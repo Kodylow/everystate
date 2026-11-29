@@ -1240,8 +1240,12 @@ fn fmt_str(s: &str, o: &mut String) {
     }
     o.push('"');
 }
+/// TLC's test for a field name (FcnRcdValue.isName): letters, digits and `_` with at least one letter, and
+/// not the start of a fairness operator. A function whose keys are all such strings prints as a record.
 fn is_ident(s: &str) -> bool {
-    s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') && s.bytes().any(|c| c.is_ascii_alphabetic())
+    s.chars().all(|c| c.is_alphanumeric() || c == '_')
+        && s.chars().any(|c| c.is_alphabetic())
+        && !(s.chars().count() > 3 && (s.starts_with("WF_") || s.starts_with("SF_")))
 }
 
 thread_local! {
@@ -1371,21 +1375,23 @@ pub fn fmt_into(v: &Value, o: &mut String) {
             o.push_str(">>");
         }
         Value::Record(r) => {
-            o.push('[');
-            for i in 0..r.names.len() {
+            // [a |-> 1] only when every key is a name; otherwise ("72" :> 1 @@ ...), as TLC prints it
+            let names: Vec<_> = r.names.iter().map(|n| str_of(*n)).collect();
+            let rec = names.iter().all(|n| is_ident(n));
+            o.push(if rec { '[' } else { '(' });
+            for (i, n) in names.iter().enumerate() {
                 if i > 0 {
-                    o.push_str(", ");
+                    o.push_str(if rec { ", " } else { " @@ " });
                 }
-                let n = str_of(r.names[i]);
-                if is_ident(&n) {
-                    o.push_str(&n);
+                if rec {
+                    o.push_str(n);
                 } else {
-                    fmt_str(&n, o);
+                    fmt_str(n, o);
                 }
-                o.push_str(" |-> ");
+                o.push_str(if rec { " |-> " } else { " :> " });
                 fmt_into(&r.vals[i], o);
             }
-            o.push(']');
+            o.push(if rec { ']' } else { ')' });
         }
         Value::Fcn(f) => {
             o.push('(');

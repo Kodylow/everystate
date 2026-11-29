@@ -315,8 +315,35 @@ impl<'a, 'b> Liveness<'a, 'b> {
             return x.clone();
         }
         match &**x {
-            LE::And(xs, _) => mk_junc(true, xs.iter().map(|y| self.simp(y)).collect()),
-            LE::Or(xs, _) => mk_junc(false, xs.iter().map(|y| self.simp(y)).collect()),
+            // As TLC does: []<>p \/ []<>q is []<>(p \/ q), and <>[]p /\ <>[]q is <>[](p /\ q). Without this a
+            // conjunction of n fairness conditions written as disjunctions has 2^n disjuncts in its normal form.
+            LE::And(xs, _) | LE::Or(xs, _) => {
+                let and = matches!(&**x, LE::And(..));
+                let (mut rest, mut bodies) = (vec![], vec![]);
+                for y in xs {
+                    let y = self.simp(y);
+                    let body = match &*y {
+                        LE::Eventually(a) if and => match &**a {
+                            LE::Always(b) if lvl(b) <= 2 => Some(b.clone()),
+                            _ => None,
+                        },
+                        LE::Always(a) if !and => match &**a {
+                            LE::Eventually(b) if lvl(b) <= 2 => Some(b.clone()),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    match body {
+                        Some(b) => bodies.push(b),
+                        None => rest.push(y),
+                    }
+                }
+                if !bodies.is_empty() {
+                    let b = mk_junc(and, bodies);
+                    rest.push(if and { self.mk_eventually(self.mk_always(b)) } else { self.mk_always(self.mk_eventually(b)) });
+                }
+                mk_junc(and, rest)
+            }
             LE::Always(a0) => {
                 let a = self.simp(a0);
                 match &*a {

@@ -1898,7 +1898,7 @@ impl Comp {
                                     }
                                 }
                                 if is_eq {
-                                    let v = rhs(cx)?;
+                                    let v = ev.settle(rhs(cx)?)?;
                                     cx.nxt.set(idx, v);
                                     ev.n_assigned.set(ev.n_assigned.get() + 1);
                                     let r = k();
@@ -1911,7 +1911,7 @@ impl Comp {
                                 ev.n_assigned.set(ev.n_assigned.get() + 1);
                                 let mut r = Ok(());
                                 for x in es {
-                                    cx.nxt.set(idx, x.clone());
+                                    cx.nxt.set(idx, ev.settle(x.clone())?);
                                     r = k();
                                     if r.is_err() {
                                         break;

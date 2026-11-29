@@ -380,6 +380,45 @@ pub fn check_stack() -> R<()> {
     Ok(())
 }
 
+/// `v` with every lazy filtered set in it enumerated; None when there is none.
+fn settle_value(v: &Value) -> R<Option<Value>> {
+    fn lazy(s: &SetV) -> bool {
+        match &s.k {
+            SetK::Filter(_) => true,
+            SetK::Cup(a, b) | SetK::Cap(a, b) | SetK::Diff(a, b) | SetK::FcnSet(a, b) => lazy(a) || lazy(b),
+            SetK::Subset(a) | SetK::Seq(a) | SetK::KSubset(_, a) => lazy(a),
+            SetK::RecSet(_, ss) | SetK::Cross(ss) | SetK::Union(ss) => ss.iter().any(|x| lazy(x)),
+            _ => false,
+        }
+    }
+    fn all(vs: &[Value]) -> R<Option<Vec<Value>>> {
+        let mut out: Option<Vec<Value>> = None;
+        for (i, x) in vs.iter().enumerate() {
+            if let Some(n) = settle_value(x)? {
+                out.get_or_insert_with(|| vs.to_vec())[i] = n;
+            }
+        }
+        Ok(out)
+    }
+    Ok(match v {
+        Value::Set(s) if lazy(s) => {
+            if !s.enumerable() {
+                return Ok(None);
+            }
+            let es = s.elems()?;
+            Some(SetV::of(all(es)?.unwrap_or_else(|| es.to_vec())))
+        }
+        Value::Set(s) => match &s.k {
+            SetK::Enum(es) => all(es)?.map(SetV::of),
+            _ => None,
+        },
+        Value::Tuple(t) => all(&t.e)?.map(|e| Value::Tuple(TupleV::rc(e))),
+        Value::Record(r) => all(&r.vals)?.map(|e| Value::Record(Rc::new(RecordV::new(r.names.clone(), e)))),
+        Value::Fcn(f) => all(&f.vals)?.map(|e| Value::Fcn(Rc::new(FcnV::new(f.dom.clone(), e)))),
+        _ => None,
+    })
+}
+
 fn captures_ctx(v: &Value) -> bool {
     fn set(s: &SetV) -> bool {
         match &s.k {
@@ -451,6 +490,8 @@ pub struct Evaluator {
     pub init_mode: Cell<bool>,          // enumerating initial states: `cur` is partial and mutable
     pub prime_depth: Cell<u32>,
     pub st_touch: Cell<u64>,
+    /// lazy filtered sets made so far whose predicate reads the state (see `settle`)
+    pub lazy_made: Cell<u64>,
     pub pr_touch: Cell<u64>,
     pub call_depth: Cell<u32>,
     pub n_assigned: Cell<i64>, // number of target variables assigned during enumeration
@@ -505,6 +546,7 @@ impl Evaluator {
             init_mode: Cell::new(false),
             prime_depth: Cell::new(0),
             st_touch: Cell::new(0),
+            lazy_made: Cell::new(0),
             pr_touch: Cell::new(0),
             call_depth: Cell::new(0),
             n_assigned: Cell::new(0),
@@ -1610,6 +1652,25 @@ impl Evaluator {
             E::SetFilter { bound, pred } => {
                 let s = self.eval_set(bound.set.as_ref().unwrap(), ctx)?;
                 if !s.reducible() {
+                    // The predicate is not evaluated now, so the reads it will make are not counted yet. Count
+                    // them here: a cell or definition holding this set must not be taken for a constant (or for
+                    // a value of this state alone, when the predicate has primes) and reused in another state.
+                    let lvl = crate::modules::level_of(pred);
+                    if lvl > 0 {
+                        self.lazy_made.set(self.lazy_made.get() + 1);
+                    }
+                    if self.prime_depth.get() > 0 {
+                        if lvl > 0 {
+                            self.pr_touch.set(self.pr_touch.get() + 1);
+                        }
+                    } else {
+                        if lvl > 0 {
+                            self.st_touch.set(self.st_touch.get() + 1);
+                        }
+                        if lvl > 1 {
+                            self.pr_touch.set(self.pr_touch.get() + 1);
+                        }
+                    }
                     // the predicate may depend on the state: capture it for later (lazy) evaluation
                     return Ok(Value::Set(Rc::new(SetV::new(SetK::Filter(Box::new(FilterSet {
                         s,
@@ -2383,6 +2444,17 @@ impl Evaluator {
         }
     }
 
+    /// A value about to become the value of a variable. A lazy filtered set inside it keeps the states it was
+    /// made in, and those are buffers that change once the enumeration moves on: enumerate it now. Nothing
+    /// is looked at unless the run has made such a set.
+    #[inline]
+    pub fn settle(&self, v: Value) -> R<Value> {
+        if self.lazy_made.get() == 0 {
+            return Ok(v);
+        }
+        Ok(settle_value(&v)?.unwrap_or(v))
+    }
+
     // ---------- lazy filtered sets ----------
     fn in_state<T>(&self, f: &FilterSet, g: impl FnOnce() -> R<T>) -> R<T> {
         let c0 = self.cur.replace(f.cur.clone());
@@ -2705,6 +2777,7 @@ impl Evaluator {
                         let tgt = tgt as usize;
                         if arr.is_undef(tgt) {
                             let v = self.eval(&a[1], ctx)?;
+                            let v = self.settle(v)?;
                             arr.set(tgt, v);
                             self.n_assigned.set(self.n_assigned.get() + 1);
                             let r = k();
@@ -2725,7 +2798,7 @@ impl Evaluator {
                             self.n_assigned.set(self.n_assigned.get() + 1);
                             let mut r = Ok(());
                             for x in es {
-                                arr.set(tgt, x.clone());
+                                arr.set(tgt, self.settle(x.clone())?);
                                 r = k();
                                 if r.is_err() {
                                     break;

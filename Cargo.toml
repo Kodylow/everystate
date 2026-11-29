@@ -1,6 +1,6 @@
 [package]
 name = "everystate"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2021"
 repository = "https://github.com/mattzcarey/everystate"
 description = "A TLA+ model checker with no Java dependency (TLC-compatible)"

@@ -10,8 +10,10 @@ on:
     branches: [main]
     paths: ['.github/workflows/release.yml', 'package.json']
   workflow_dispatch:
+# Every action is pinned to a commit: a tag or a branch can be moved, and the publish jobs can mint the
+# tokens that npm and crates.io trust. Update a pin by hand, after reading what changed.
 permissions:
-  contents: write
+  contents: read
 jobs:
   build:
     strategy:
@@ -26,9 +28,10 @@ jobs:
           - { os: windows-latest,   target: x86_64-pc-windows-msvc,     npm: win32-x64,    exe: everystate.exe }  # also covers Windows paths and CRLF checkouts
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # the stable branch on 2026-11-29
         with:
+          toolchain: stable
           targets: ${{ matrix.target }}
       - name: Install musl tools
         if: contains(matrix.target, 'musl')
@@ -41,7 +44,7 @@ jobs:
           set +e
           target/${{ matrix.target }}/release/${{ matrix.exe }} examples/Counter.tla
           test $? -eq 12
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: everystate-${{ matrix.npm }}
           path: target/${{ matrix.target }}/release/${{ matrix.exe }}
@@ -54,20 +57,21 @@ jobs:
       id-token: write   # npm trusted publishing
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # the stable branch on 2026-11-29
         with:
+          toolchain: stable
           targets: wasm32-unknown-unknown
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
           registry-url: https://registry.npmjs.org
       - name: npm 11.5.1 or later is needed for trusted publishing
-        run: npm install -g npm@latest && npm --version
+        run: npm install -g npm@11.21.3 && npm --version
       - name: Check the tag matches package.json
         if: startsWith(github.ref, 'refs/tags/v')
         run: test "v$(node -p "require('./package.json').version")" = "${GITHUB_REF_NAME}"
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: artifacts
       - name: Build the WebAssembly module and run the tests
@@ -139,8 +143,10 @@ jobs:
       id-token: write
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # the stable branch on 2026-11-29
+        with:
+          toolchain: stable
       - name: Is this version on crates.io already?
         id: check
         run: |
@@ -148,7 +154,7 @@ jobs:
           code=$(curl -s -o /dev/null -w '%{http_code}' -A "everystate-release-workflow" "https://crates.io/api/v1/crates/everystate/$version")
           echo "everystate $version: HTTP $code"
           if [ "$code" != 200 ]; then echo "publish=true" >> "$GITHUB_OUTPUT"; fi
-      - uses: rust-lang/crates-io-auth-action@v1
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
         if: steps.check.outputs.publish == 'true'
         id: auth
       - if: steps.check.outputs.publish == 'true'

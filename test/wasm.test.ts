@@ -135,3 +135,17 @@ test('simulate: random behaviours instead of the whole state space', () => {
   // exhaustive results carry no simulation fields
   assert.equal(check(input).result.mode, undefined);
 });
+
+test('the WebAssembly command exits 151 for a configuration error and 150 for a parse error, as the native binary does', async () => {
+  const { spawnSync } = await import('node:child_process');
+  const fs = await import('node:fs'), os = await import('node:os'), path = await import('node:path');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'everystate-wasm-cli-'));
+  fs.writeFileSync(path.join(dir, 'Ok.tla'), '---- MODULE Ok ----\nVARIABLE x\nInit == x = 0\nNext == x\' = x\n====\n');
+  fs.writeFileSync(path.join(dir, 'Ok.cfg'), 'INIT Missing\nNEXT Next\n');
+  fs.writeFileSync(path.join(dir, 'Bad.tla'), '---- MODULE Bad ----\nInit == == 1\n====\n');
+  fs.writeFileSync(path.join(dir, 'Bad.cfg'), 'INIT Init\nNEXT Init\n');
+  const cli = path.resolve(import.meta.dirname, '../wasm/cli.mjs');
+  assert.equal(spawnSync(process.execPath, [cli, 'Ok.tla'], { cwd: dir }).status, 151);
+  assert.equal(spawnSync(process.execPath, [cli, 'Bad.tla'], { cwd: dir }).status, 150);
+  fs.rmSync(dir, { recursive: true, force: true });
+});

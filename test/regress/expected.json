@@ -1,0 +1,112 @@
+{
+ "issue18-cardinality-of-nested-filter": {
+  "exit": 12,
+  "generated": 7,
+  "distinct": 6
+ },
+ "issue10-print-cross": {
+  "exit": 12,
+  "generated": 2,
+  "distinct": 2
+ },
+ "issue10-print-tuple-pattern": {
+  "exit": 12,
+  "generated": 2,
+  "distinct": 2
+ },
+ "issue10-print-subset": {
+  "exit": 12,
+  "generated": 2,
+  "distinct": 2
+ },
+ "issue10-print-fcnset": {
+  "exit": 12,
+  "generated": 2,
+  "distinct": 2
+ },
+ "issue10-print-recset": {
+  "exit": 12,
+  "generated": 2,
+  "distinct": 2
+ },
+ "issue10-print-named-base": {
+  "exit": 12,
+  "generated": 2,
+  "distinct": 2
+ },
+ "issue10-print-explicit": {
+  "exit": 12,
+  "generated": 2,
+  "distinct": 2
+ },
+ "issue10-print-interval": {
+  "exit": 12,
+  "generated": 2,
+  "distinct": 2
+ },
+ "issue10-inv-printt": {
+  "exit": 12,
+  "generated": 2,
+  "distinct": 2
+ },
+ "issue10-inv-cardinality": {
+  "exit": 12,
+  "generated": 2,
+  "distinct": 2
+ },
+ "issue10-inv-exists": {
+  "exit": 12,
+  "generated": 2,
+  "distinct": 2
+ },
+ "issue10-inv-plain": {
+  "exit": 12,
+  "generated": 2,
+  "distinct": 2
+ },
+ "issue10-inv-id": {
+  "exit": 12,
+  "generated": 2,
+  "distinct": 2
+ },
+ "issue3-init-filter": {
+  "exit": 0,
+  "generated": 2,
+  "distinct": 1
+ },
+ "issue3-init-filter-in-definition": {
+  "exit": 0,
+  "generated": 4,
+  "distinct": 2
+ },
+ "issue3-init-filter-nested": {
+  "exit": 0,
+  "generated": 4,
+  "distinct": 2
+ },
+ "issue3-init-filter-in-choice": {
+  "exit": 0,
+  "generated": 6,
+  "distinct": 3
+ },
+ "next-filter-of-old-state": {
+  "exit": 0,
+  "generated": 4,
+  "distinct": 4
+ },
+ "next-filter-of-new-state": {
+  "exit": 0,
+  "generated": 9,
+  "distinct": 6
+ },
+ "filter-in-let-used-twice": {
+  "exit": 0,
+  "generated": 4,
+  "distinct": 4
+ },
+ "issue15-exists-over-filtered-function-set": {
+  "exit": 0,
+  "generated": 6433,
+  "distinct": 584
+ }
+}

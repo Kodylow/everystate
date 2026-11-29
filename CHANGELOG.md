@@ -1,5 +1,17 @@
 # everystate
 
+## 0.4.2
+
+### Patch Changes
+
+- e8c5020: A function whose domain is a set of strings prints in record form only when every key is a name, as TLC does; otherwise as `("72" :> 1 @@ ...)`. The old output `["72" |-> 1]` was not TLA+.
+- 8b51482: Release pipeline: every GitHub Action is pinned to a commit, the npm version used for publishing is fixed, and the workflow's default permission is read-only.
+- 93212bf: Fix wrong results with set filters over a product, a function set, a record set or `SUBSET` whose predicate reads the state. A definition holding such a set could keep its value from an earlier state, which gave missed and false invariant violations and wrong state counts (#10, #15, #18), and such a set assigned to a variable in `Init` failed with "identifier is either undefined" (#3).
+- e786297: Liveness: a disjunction of `[]<>` formulas is checked as one `[]<>` of the disjunction (and a conjunction of `<>[]` as one `<>[]`), as TLC does. Fairness written by hand as `[]<>~G \/ []<><<A>>_v` over 17 or more actions no longer fails with "The temporal formula is too large to check" (#19).
+- a8167a9: An option that is not one of TLC's is now an error (`Error: unrecognized option`), as in TLC, instead of being dropped. TLC options that would change the result and are not implemented (`-continue`, `-difftrace`, `-dfid`, `-recover`, `-dumpTrace`, `-loadTrace`, `-view`, `-inv`, `-invlevel`, `-postCondition`) print a warning saying so (#4).
+- eedd700: The WebAssembly fallback of the command exits with status 151 for a configuration error, as the native binary does, instead of 150.
+- a4ab43a: The `tla2sany.xml.XMLExporter` stand-in writes `<level>` before `<uniquename>`, as SANY does, so readers that take the elements in document order find the levels (#5).
+
 ## 0.4.1
 
 ### Patch Changes

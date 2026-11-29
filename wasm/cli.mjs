@@ -54,6 +54,6 @@ try {
   const codes = { ok: 0, assumption: 10, deadlock: 11, invariant: 12, 'invariant-init': 12, 'action-property': 13, 'implied-init': 13, liveness: 13, incomplete: 75 };
   process.exitCode = codes[result.status] ?? 255;
 } catch (e) {
-  console.log(JSON.stringify({ status: 'setup-error', message: e.message }));
-  process.exit(150);
+  console.log(JSON.stringify({ status: 'setup-error', kind: e.kind, message: e.message }));
+  process.exit(e.kind === 'config' ? 151 : 150); // as the native binary: 151 for the configuration, 150 for the spec
 }
