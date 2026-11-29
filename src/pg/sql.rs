@@ -95,10 +95,11 @@ pub enum Agg {
     Sum,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ConflictAction {
     Error,
     DoNothing,
+    DoUpdate(Vec<(String, ExprIr)>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -128,24 +129,26 @@ pub enum SqlOp {
         nowait: bool,
         skip_locked: bool,
         agg: Option<(Agg, Option<String>)>,
+        order_by: Option<(String, bool)>,
+        limit: Option<usize>,
     },
     Update {
         table: String,
         sets: Vec<(String, ExprIr)>,
         pred: Pred,
-        returning: bool,
+        returning: Vec<String>,
     },
     Insert {
         table: String,
         cols: Vec<String>,
         values: Vec<Val>,
         on_conflict: ConflictAction,
-        returning: bool,
+        returning: Vec<String>,
     },
     Delete {
         table: String,
         pred: Pred,
-        returning: bool,
+        returning: Vec<String>,
     },
     Effect {
         name: String,
@@ -207,6 +210,7 @@ fn eval_val(expr: &Expr, params: &[Option<String>]) -> Result<Val, String> {
             Val::Int(i) => Ok(Val::Int(-i)),
             other => Err(format!("unary minus on {:?}", other)),
         },
+        Expr::Cast { expr, .. } => eval_val(expr, params),
         Expr::Cast { expr, .. } => eval_val(expr, params),
         Expr::Nested(inner) => eval_val(inner, params),
         other => Err(format!("expected literal/param, got: {}", other)),
@@ -340,6 +344,25 @@ fn is_benign_session_sql(trimmed: &str) -> bool {
         || u == "SELECT 1"
         || u.starts_with("SELECT CURRENT_SETTING(")
         || u.starts_with("SELECT VERSION()")
+        || u.starts_with("SELECT PG_CATALOG.VERSION()")
+        || u.starts_with("SELECT CURRENT_SCHEMA()")
+        || u.starts_with("SHOW ")
+}
+
+fn parse_returning(ret: &Option<Vec<SelectItem>>) -> Vec<String> {
+    let Some(items) = ret else { return vec![]; };
+    let mut cols = Vec::new();
+    for item in items {
+        match item {
+            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _) => cols.push("*".into()),
+            SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
+                if let Ok(c) = col_name(e) {
+                    cols.push(c);
+                }
+            }
+        }
+    }
+    cols
 }
 
 /// Parses one SQL string (which may contain multiple semicolon-separated statements in simple query
@@ -483,7 +506,7 @@ fn classify_stmt(stmt: Statement, raw_sql: &str, params: &[Option<String>]) -> S
                 table: tname,
                 sets,
                 pred,
-                returning: returning.is_some(),
+                returning: parse_returning(&returning),
             }
         }
         Statement::Insert(ins) => {
@@ -495,10 +518,37 @@ fn classify_stmt(stmt: Statement, raw_sql: &str, params: &[Option<String>]) -> S
                     action: OnConflictAction::DoNothing,
                     ..
                 })) => ConflictAction::DoNothing,
+                Some(sqlparser::ast::OnInsert::OnConflict(OnConflict {
+                    action: OnConflictAction::DoUpdate(do_upd),
+                    ..
+                })) => {
+                    let mut sets = Vec::with_capacity(do_upd.assignments.len());
+                    for a in do_upd.assignments {
+                        let col = match a.target {
+                            AssignmentTarget::ColumnName(obj) => table_name(&obj),
+                            _ => {
+                                return SqlOp::Unmodelled {
+                                    sql: raw_sql.to_string(),
+                                    reason: "tuple assignment in ON CONFLICT DO UPDATE".into(),
+                                };
+                            }
+                        };
+                        match parse_expr_ir(&a.value, params) {
+                            Ok(ir) => sets.push((col, ir)),
+                            Err(reason) => {
+                                return SqlOp::Unmodelled {
+                                    sql: raw_sql.to_string(),
+                                    reason,
+                                };
+                            }
+                        }
+                    }
+                    ConflictAction::DoUpdate(sets)
+                }
                 Some(_) => {
                     return SqlOp::Unmodelled {
                         sql: raw_sql.to_string(),
-                        reason: "INSERT ON CONFLICT DO UPDATE is not modelled".into(),
+                        reason: "unsupported ON CONFLICT clause".into(),
                     };
                 }
             };
@@ -539,7 +589,7 @@ fn classify_stmt(stmt: Statement, raw_sql: &str, params: &[Option<String>]) -> S
                 cols,
                 values,
                 on_conflict,
-                returning: ins.returning.is_some(),
+                returning: parse_returning(&ins.returning),
             }
         }
         Statement::Delete(del) => {
@@ -577,7 +627,7 @@ fn classify_stmt(stmt: Statement, raw_sql: &str, params: &[Option<String>]) -> S
             SqlOp::Delete {
                 table: tname,
                 pred,
-                returning: del.returning.is_some(),
+                returning: parse_returning(&del.returning),
             }
         }
         _ => SqlOp::Unmodelled {
@@ -647,7 +697,7 @@ fn classify_query(q: Query, raw_sql: &str, params: &[Option<String>]) -> SqlOp {
     let mut agg = None;
     for item in &sel.projection {
         match item {
-            SelectItem::Wildcard(_) => cols.push("*".into()),
+            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _) => cols.push("*".into()),
             SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
                 if let Expr::Function(f) = e {
                     let fname = table_name(&f.name);
@@ -682,12 +732,6 @@ fn classify_query(q: Query, raw_sql: &str, params: &[Option<String>]) -> SqlOp {
                     }
                 }
             }
-            _ => {
-                return SqlOp::Unmodelled {
-                    sql: raw_sql.to_string(),
-                    reason: "qualified wildcard in SELECT is not modelled".into(),
-                };
-            }
         }
     }
     let pred = match sel.selection {
@@ -702,6 +746,19 @@ fn classify_query(q: Query, raw_sql: &str, params: &[Option<String>]) -> SqlOp {
             }
         },
     };
+    let order_by = q.order_by.as_ref().and_then(|ob| {
+        ob.exprs.first().and_then(|o| {
+            col_name(&o.expr).ok().map(|c| (c, o.asc.unwrap_or(true)))
+        })
+    });
+    let limit = q.limit.as_ref().and_then(|e| {
+        if let Ok(Val::Int(n)) = eval_val(e, params) {
+            if n >= 0 {
+                return Some(n as usize);
+            }
+        }
+        None
+    });
     SqlOp::Select {
         table: tname,
         cols,
@@ -710,6 +767,8 @@ fn classify_query(q: Query, raw_sql: &str, params: &[Option<String>]) -> SqlOp {
         nowait,
         skip_locked,
         agg,
+        order_by,
+        limit,
     }
 }
 
@@ -733,19 +792,21 @@ mod tests {
                 nowait: false,
                 skip_locked: false,
                 agg: None,
+                order_by: None,
+                limit: None,
             }]
         );
         assert_eq!(
-            parse_sql("UPDATE accounts SET balance = balance - $1 WHERE id = $2", &[Some("50".into()), Some("1".into())]),
+            parse_sql("UPDATE accounts SET balance = balance - $1 WHERE id = $2 RETURNING balance", &[Some("50".into()), Some("1".into())]),
             vec![SqlOp::Update {
                 table: "accounts".into(),
                 sets: vec![("balance".into(), ExprIr::Sub("balance".into(), 50))],
                 pred: Pred::Eq("id".into(), Val::Int(1)),
-                returning: false,
+                returning: vec!["balance".into()],
             }]
         );
         assert_eq!(
-            parse_sql("SELECT id FROM jobs WHERE status = 'queued' FOR UPDATE SKIP LOCKED", &[]),
+            parse_sql("SELECT id FROM jobs WHERE status = 'queued' ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED", &[]),
             vec![SqlOp::Select {
                 table: "jobs".into(),
                 cols: vec!["id".into()],
@@ -754,6 +815,8 @@ mod tests {
                 nowait: false,
                 skip_locked: true,
                 agg: None,
+                order_by: Some(("id".into(), true)),
+                limit: Some(1),
             }]
         );
         // CTE must be explicitly flagged as Unmodelled (Hard Invariant #2)

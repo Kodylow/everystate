@@ -39,6 +39,8 @@ pub struct AppScenarioSpec {
     pub invariants: Vec<InvariantSpec>,
     #[serde(default)]
     pub allow_crash: bool,
+    #[serde(default)]
+    pub detect_deadlocks: bool,
     pub requests: Vec<HttpRequestSpec>,
     /// Optional SQL query returning violation messages (0 rows = ok; any row = violation text).
     #[serde(default)]
@@ -173,13 +175,18 @@ impl Workload for AppWorkload {
     fn allow_crash(&self) -> bool {
         self.spec.allow_crash
     }
+    fn detect_deadlocks(&self) -> bool {
+        self.spec.detect_deadlocks
+    }
     fn reset_db(&self, admin: &mut postgres::Client) -> Result<(), String> {
         admin
             .batch_execute(&self.spec.setup_sql)
             .map_err(|e| format!("reset_db {}: {}", self.spec.name, e))
     }
-    fn spawn_actors(&self, proxy_addr: &str) -> Vec<thread::JoinHandle<()>> {
-        self.start_app(proxy_addr).expect("start unmodified app");
+    fn start_service(&self, proxy_addr: &str) -> Result<(), String> {
+        self.start_app(proxy_addr)
+    }
+    fn spawn_actors(&self, _proxy_addr: &str) -> Vec<thread::JoinHandle<()>> {
         let port = self.spec.app_port;
         let mut handles = Vec::new();
         for (idx, req) in self.spec.requests.iter().cloned().enumerate() {
@@ -237,6 +244,7 @@ pub fn run_app_spec(
     admin_dsn: &str,
     upstream_addr: &str,
     save_repro_path: Option<&str>,
+    report_path: Option<&str>,
 ) -> Result<OracleReport, String> {
     let raw = std::fs::read_to_string(spec_path)
         .map_err(|e| format!("read spec {}: {}", spec_path, e))?;
@@ -247,13 +255,16 @@ pub fn run_app_spec(
     if rep.verdict == VerdictKind::Race {
         if let Some(out_path) = save_repro_path {
             let saved = SavedRepro {
-                spec,
+                spec: spec.clone(),
                 schedule: rep.schedule.clone(),
                 property: rep.property.clone(),
             };
             let json = serde_json::to_string_pretty(&saved).map_err(|e| e.to_string())?;
             std::fs::write(out_path, json).map_err(|e| e.to_string())?;
         }
+    }
+    if let Some(rp) = report_path {
+        write_html_report(rp, &rep, save_repro_path)?;
     }
     Ok(rep)
 }
@@ -267,9 +278,154 @@ pub fn run_saved_repro(
         .map_err(|e| format!("read repro {}: {}", repro_path, e))?;
     let saved: SavedRepro =
         serde_json::from_str(&raw).map_err(|e| format!("parse repro {}: {}", repro_path, e))?;
+    let is_dl = saved.property.as_deref() == Some("NoDeadlock");
     let wl = AppWorkload::new(saved.spec);
-    let out = drive_run(&wl, admin_dsn, upstream_addr, None, Some(&saved.schedule))?;
+    let mut out = drive_run(&wl, admin_dsn, upstream_addr, None, Some(&saved.schedule))?;
+    if is_dl
+        && out.violations.is_empty()
+        && out
+            .log
+            .iter()
+            .any(|r| r.obs == crate::pg::proxy::Obs::Err("40P01".into()))
+    {
+        out.violations
+            .push("PostgreSQL deadlock detected (SQLSTATE 40P01)".into());
+    }
     Ok((!out.violations.is_empty(), out.violations, out.log))
+}
+
+fn html_esc(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+pub fn write_html_report(
+    path: &str,
+    rep: &OracleReport,
+    repro_path: Option<&str>,
+) -> Result<(), String> {
+    let badge_class = match rep.verdict {
+        VerdictKind::Safe => "safe",
+        VerdictKind::Race => "race",
+        _ => "warn",
+    };
+    let badge_text = match rep.verdict {
+        VerdictKind::Safe => "SAFE (ALL INTERLEAVINGS VERIFIED)",
+        VerdictKind::Race => {
+            if rep.property.as_deref() == Some("NoDeadlock") {
+                "DEADLOCK CONFIRMED (PG 40P01)"
+            } else {
+                "RACE CONFIRMED ON REAL POSTGRESQL 18"
+            }
+        }
+        VerdictKind::Unsupported => "UNSUPPORTED SQL (NO FALSE SAFE)",
+        VerdictKind::Nondeterministic => "NONDETERMINISTIC APP (NO FALSE SAFE)",
+        VerdictKind::ModelMismatch => "MODEL MISMATCH",
+        VerdictKind::Incomplete => "INCOMPLETE",
+    };
+    let mut rows_html = String::new();
+    for (idx, line) in rep.story.iter().enumerate() {
+        let trimmed = line.trim();
+        if let Some(broken) = trimmed.strip_prefix("BROKEN:") {
+            rows_html.push_str(&format!(
+                "<tr class=\"broken\"><td class=\"step\">!</td><td colspan=\"3\"><strong>INVARIANT VIOLATED:</strong> {}</td></tr>\n",
+                html_esc(broken.trim())
+            ));
+        } else {
+            let mut parts = trimmed.splitn(2, "  ->  ");
+            let left = parts.next().unwrap_or("");
+            let obs = parts.next().unwrap_or("");
+            let mut lp = left.splitn(2, ' ');
+            let actor = lp.next().unwrap_or("").trim();
+            let sql = lp.next().unwrap_or("").trim();
+            let actor_cls = if actor.ends_with('1') {
+                "a1"
+            } else if actor.ends_with('2') {
+                "a2"
+            } else {
+                "a3"
+            };
+            let obs_cls = if obs.starts_with("err:") || obs == "crashed" {
+                "obs err"
+            } else {
+                "obs"
+            };
+            rows_html.push_str(&format!(
+                "<tr><td class=\"step\">{}</td><td><span class=\"pill {}\">{}</span></td><td class=\"sql\"><code>{}</code></td><td class=\"{}\">{}</td></tr>\n",
+                idx + 1,
+                actor_cls,
+                html_esc(actor),
+                html_esc(sql),
+                obs_cls,
+                html_esc(obs)
+            ));
+        }
+    }
+    let repro_block = if let Some(rp) = repro_path {
+        if rep.verdict == VerdictKind::Race {
+            format!(
+                "<div class=\"repro\"><strong>Deterministic 1-command replay:</strong> <code>everystate race --repro {}</code></div>",
+                html_esc(rp)
+            )
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
+    let html = format!(
+        r#"<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>everystate race — {name}</title>
+<style>
+body{{font-family:ui-sans-serif,system-ui,-apple-system,sans-serif;background:#0d1117;color:#e6edf3;margin:0;padding:32px;line-height:1.5}}
+.wrap{{max-width:980px;margin:0 auto}}
+h1{{margin:0 0 8px;font-size:24px}}
+.badge{{display:inline-block;padding:4px 12px;border-radius:999px;font-size:12px;font-weight:700;letter-spacing:.04em}}
+.badge.race{{background:#3d1419;color:#ff7b72;border:1px solid #f85149}}
+.badge.safe{{background:#122d1e;color:#3fb950;border:1px solid #2ea043}}
+.badge.warn{{background:#342309;color:#d29922;border:1px solid #9e6a03}}
+.stats{{display:flex;gap:16px;margin:18px 0 24px;flex-wrap:wrap}}
+.stat{{background:#161b22;border:1px solid #30363d;border-radius:8px;padding:12px 16px;min-width:130px}}
+.stat .k{{font-size:11px;color:#8b949e;text-transform:uppercase;letter-spacing:.06em}}
+.stat .v{{font-size:20px;font-weight:700;margin-top:2px}}
+table{{width:100%;border-collapse:collapse;background:#161b22;border:1px solid #30363d;border-radius:8px;overflow:hidden}}
+th,td{{padding:10px 12px;border-bottom:1px solid #21262d;text-align:left;vertical-align:top;font-size:13px}}
+th{{background:#1f242c;color:#8b949e;font-size:11px;text-transform:uppercase;letter-spacing:.06em}}
+.step{{color:#8b949e;width:36px;text-align:right;font-family:ui-monospace,monospace}}
+.sql code{{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;color:#c9d1d9;font-size:12.5px}}
+.obs{{font-family:ui-monospace,monospace;color:#79c0ff;white-space:nowrap}}
+.obs.err{{color:#ff7b72;font-weight:700}}
+.pill{{display:inline-block;padding:2px 8px;border-radius:6px;font-size:12px;font-weight:600;font-family:ui-monospace,monospace}}
+.a1{{background:#1f3a5f;color:#79c0ff}}.a2{{background:#3b2653;color:#d2a8ff}}.a3{{background:#1f3d2b;color:#56d364}}
+tr.broken td{{background:#3d1419;color:#ffa198;border-top:2px solid #f85149}}
+.repro{{margin-top:20px;padding:14px 16px;background:#161b22;border:1px solid #30363d;border-radius:8px;font-size:13px}}
+.repro code{{font-family:ui-monospace,monospace;color:#79c0ff}}
+</style></head><body><div class="wrap">
+<h1>everystate race — {name}</h1>
+<span class="badge {badge_class}">{badge_text}</span>
+<div class="stats">
+  <div class="stat"><div class="k">Duration</div><div class="v">{ms} ms</div></div>
+  <div class="stat"><div class="k">Postgres Runs</div><div class="v">{pg_runs}</div></div>
+  <div class="stat"><div class="k">TLA+ Checks</div><div class="v">{checks}</div></div>
+  <div class="stat"><div class="k">Distinct States</div><div class="v">{states}</div></div>
+</div>
+<table><thead><tr><th>#</th><th>Actor</th><th>SQL Statement</th><th>PG Observation</th></tr></thead>
+<tbody>{rows}</tbody></table>
+{repro}
+</div></body></html>"#,
+        name = html_esc(&rep.name),
+        badge_class = badge_class,
+        badge_text = badge_text,
+        ms = rep.ms,
+        pg_runs = rep.pg_runs,
+        checks = rep.checks,
+        states = rep.distinct_states,
+        rows = rows_html,
+        repro = repro_block,
+    );
+    std::fs::write(path, html).map_err(|e| format!("write report {}: {}", path, e))
 }
 
 /// Runs the standalone transparent Postgres wire proxy (`everystate pg-proxy`).

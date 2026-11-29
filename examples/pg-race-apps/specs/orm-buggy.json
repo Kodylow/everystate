@@ -1,0 +1,15 @@
+{
+  "name": "sqlalchemy-orm-buggy",
+  "app_cmd": ["env", "ORM_MODE=buggy", "python3", "/root/everystate/examples/pg-race-apps/sqlalchemy-orm/app.py"],
+  "app_port": 18088,
+  "setup_sql": "DROP TABLE IF EXISTS coupons, redemptions CASCADE; CREATE TABLE coupons (id int primary key, code text not null, uses int not null, max_uses int not null); CREATE TABLE redemptions (id int primary key, coupon_id int not null); INSERT INTO coupons VALUES (1, 'VIP100', 0, 1);",
+  "tables": ["coupons", "redemptions"],
+  "invariants": [
+    { "Custom": { "name": "RedemptionsWithinMaxUses", "expr": "Cardinality({rk \\in TableSet_redemptions : db[rk].exists}) <= db[\"coupons:1\"].max_uses" } }
+  ],
+  "requests": [
+    { "actor": "user1", "method": "POST", "path": "/redeem", "body": "{\"coupon_id\":1,\"user_id\":1}" },
+    { "actor": "user2", "method": "POST", "path": "/redeem", "body": "{\"coupon_id\":1,\"user_id\":2}" }
+  ],
+  "real_check_sql": "SELECT 'ORM lost update + double redemption: ' || COUNT(*) || ' redemptions for max_uses=1' FROM redemptions WHERE coupon_id = 1 HAVING COUNT(*) > 1"
+}

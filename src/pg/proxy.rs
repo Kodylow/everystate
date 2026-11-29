@@ -116,6 +116,22 @@ impl Scheduler {
         })
     }
 
+    pub fn set_gated(&self, gated: bool) {
+        let mut g = self.inner.lock().unwrap();
+        g.gated = gated;
+        self.cv.notify_all();
+    }
+
+    pub fn reset_for_run(&self) {
+        let mut g = self.inner.lock().unwrap();
+        g.log.clear();
+        for c in g.conns.values_mut() {
+            c.steps.clear();
+        }
+        g.conns.retain(|_, c| !c.done);
+        g.next_id = 1;
+    }
+
     pub fn shutdown(&self) {
         let mut g = self.inner.lock().unwrap();
         g.shutdown = true;
@@ -713,7 +729,13 @@ fn handle_conn(mut client: TcpStream, upstream_addr: &str, sched: Arc<Scheduler>
                 let (sql, _) = parse_cstr(&body);
                 let ops = parse_sql(sql, &[]);
                 let all_benign = !ops.is_empty() && ops.iter().all(|o| matches!(o, SqlOp::Benign { .. }));
-                let is_select = ops.iter().any(|o| matches!(o, SqlOp::Select { .. }));
+                let is_select = ops.iter().any(|o| match o {
+                    SqlOp::Select { .. } => true,
+                    SqlOp::Update { returning, .. }
+                    | SqlOp::Insert { returning, .. }
+                    | SqlOp::Delete { returning, .. } => !returning.is_empty(),
+                    _ => false,
+                });
                 if !all_benign && !ops.is_empty() {
                     if sched.park(conn_id, sql.to_string(), vec![], ops.clone()) == GateDecision::Crash {
                         let _ = upstream.shutdown(Shutdown::Both);
@@ -779,7 +801,13 @@ fn handle_conn(mut client: TcpStream, upstream_addr: &str, sched: Arc<Scheduler>
                         let ops = parse_sql(&s, &p);
                         let benign = !ops.is_empty()
                             && ops.iter().all(|o| matches!(o, SqlOp::Benign { .. }));
-                        let is_sel = ops.iter().any(|o| matches!(o, SqlOp::Select { .. }));
+                        let is_sel = ops.iter().any(|o| match o {
+                            SqlOp::Select { .. } => true,
+                            SqlOp::Update { returning, .. }
+                            | SqlOp::Insert { returning, .. }
+                            | SqlOp::Delete { returning, .. } => !returning.is_empty(),
+                            _ => false,
+                        });
                         (s, p, ops, benign, is_sel)
                     }
                     None => (String::new(), vec![], vec![], true, false),

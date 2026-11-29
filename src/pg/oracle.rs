@@ -219,6 +219,12 @@ pub trait Workload {
     fn allow_crash(&self) -> bool {
         false
     }
+    fn detect_deadlocks(&self) -> bool {
+        false
+    }
+    fn start_service(&self, _proxy_addr: &str) -> Result<(), String> {
+        Ok(())
+    }
     fn reset_db(&self, admin: &mut postgres::Client) -> Result<(), String>;
     /// Spawn all actors pointing at `proxy_addr` (host:port). Returns a join handle or waits until done.
     fn spawn_actors(&self, proxy_addr: &str) -> Vec<thread::JoinHandle<()>>;
@@ -264,8 +270,12 @@ pub fn drive_run(
         .map_err(|e| format!("admin connect: {}", e))?;
     workload.reset_db(&mut admin)?;
 
-    let proxy = ProxyServer::start("127.0.0.1:0", upstream_addr.to_string(), true, None)
+    let proxy = ProxyServer::start("127.0.0.1:0", upstream_addr.to_string(), false, None)
         .map_err(|e| format!("proxy start: {}", e))?;
+    // Allow any ORM/framework (SQLAlchemy, Prisma, Rails) to run startup dialect probes ungated.
+    workload.start_service(&proxy.listen_addr)?;
+    proxy.scheduler.reset_for_run();
+    proxy.scheduler.set_gated(true);
     let handles = workload.spawn_actors(&proxy.listen_addr);
 
     let actors = workload.actors();
@@ -276,16 +286,31 @@ pub fn drive_run(
             .scheduler
             .wait_actors_ready(&actors, Duration::from_secs(10))?;
         for a in order {
+            let mut tx_ended = false;
             loop {
-                let parked = proxy
-                    .scheduler
-                    .wait_actor_parked_or_done(a, Duration::from_secs(10))?;
+                let wait = if tx_ended {
+                    Duration::from_millis(120)
+                } else {
+                    Duration::from_secs(10)
+                };
+                let parked = match proxy.scheduler.wait_actor_parked_or_done(a, wait) {
+                    Ok(p) => p,
+                    Err(_) if tx_ended => false, // pooled connection stayed open & idle after COMMIT/ROLLBACK
+                    Err(e) => return Err(e),
+                };
                 if !parked {
                     break;
                 }
                 let _ = proxy
                     .scheduler
                     .step_actor(a, GateDecision::Release, &mut admin, false)?;
+                let (by_actor, _) = proxy.scheduler.snapshot_steps();
+                if let Some(last) = by_actor.get(a).and_then(|v| v.last()) {
+                    tx_ended = matches!(
+                        last.ops.last(),
+                        Some(crate::pg::sql::SqlOp::Commit) | Some(crate::pg::sql::SqlOp::Rollback)
+                    );
+                }
             }
         }
     } else if let Some(sched) = schedule {
@@ -438,6 +463,7 @@ pub fn run_oracle(
             tables: tables.clone(),
             invariants: workload.invariants(),
             allow_crash: workload.allow_crash(),
+            detect_deadlocks: workload.detect_deadlocks(),
         };
         let gen = generate_model(&input, &tree);
         checks += 1;
@@ -551,14 +577,24 @@ pub fn run_oracle(
         }
 
         // Real invariant broken in the model: confirm against real PostgreSQL 18!
-        if !real.violations.is_empty() && real.divergence.is_none() {
-            let story = format_story(&real.log, &real.violations);
+        let mut real_violations = real.violations;
+        if prop == "NoDeadlock"
+            && real_violations.is_empty()
+            && real
+                .log
+                .iter()
+                .any(|r| r.obs == crate::pg::proxy::Obs::Err("40P01".into()))
+        {
+            real_violations.push("PostgreSQL deadlock detected (SQLSTATE 40P01)".into());
+        }
+        if !real_violations.is_empty() && real.divergence.is_none() {
+            let story = format_story(&real.log, &real_violations);
             return Ok(OracleReport {
                 name: workload.name().into(),
                 verdict: VerdictKind::Race,
                 property: Some(prop),
                 schedule,
-                violations: real.violations,
+                violations: real_violations,
                 reason: None,
                 story,
                 pg_runs,
@@ -574,7 +610,7 @@ pub fn run_oracle(
                 verdict: VerdictKind::ModelMismatch,
                 property: Some(prop.clone()),
                 schedule,
-                violations: real.violations,
+                violations: real_violations,
                 reason: Some(format!(
                     "model reported {} but real Postgres did not confirm (divergence: {:?})",
                     prop, real.divergence
