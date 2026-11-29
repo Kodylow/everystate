@@ -77,6 +77,8 @@ pub struct SerialBaseline {
     pub db: BTreeMap<String, Vec<BTreeMap<String, Val>>>,
     #[serde(default)]
     pub committed: BTreeMap<String, bool>,
+    #[serde(default)]
+    pub writes: BTreeMap<String, usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -1035,7 +1037,7 @@ pub fn generate_model(input: &ModelInput, tree: &ProgramTree) -> GeneratedModel 
                 let ser_commit = if uses_ser {
                     format!(
                         "IF tx[p].iso = \"ser\" /\\ SsiCommitConflict(p, rwEdges) THEN Go(p, \"err:40001\", [NoTx EXCEPT !.iso = \"ser\"]) /\\ ReleaseLocks(p) /\\ UNCHANGED <<effects, readRows, readPreds, wroteRows, rwEdges>>{} ELSE ",
-                        seq_unch
+                        sp_unch
                     )
                 } else {
                     String::new()
@@ -1189,11 +1191,15 @@ pub fn generate_model(input: &ModelInput, tree: &ProgramTree) -> GeneratedModel 
                 }
             }
             SqlOp::Update { table, returning, from_limit, skip_locked, .. } => {
-                let ser_upd = if uses_ser {
-                    "LET newEdges == rwEdges \\cup RwOnWrite(p, t, matched, newBuf) IN IF t.iso = \"ser\" /\\ SsiWriteConflict(p, newEdges) THEN Go(p, \"err:40001\", AbortTx(t)) /\\ DbSame /\\ UNCHANGED <<effects, readRows, readPreds, wroteRows, rwEdges>> ELSE "
+                let ser_upd_owned = if uses_ser {
+                    format!(
+                        "LET newEdges == rwEdges \\cup RwOnWrite(p, t, matched, newBuf) IN IF t.iso = \"ser\" /\\ SsiWriteConflict(p, newEdges) THEN Go(p, \"err:40001\", AbortTx(t)) /\\ DbSame /\\ UNCHANGED <<effects, readRows, readPreds, wroteRows, rwEdges>>{} ELSE ",
+                        sp_unch
+                    )
                 } else {
-                    ""
+                    String::new()
                 };
+                let ser_upd = ser_upd_owned.as_str();
                 let ser_post = if uses_ser {
                     " /\\ wroteRows' = [wroteRows EXCEPT ![p] = @ \\cup matched] /\\ rwEdges' = rwEdges \\cup RwOnWrite(p, t, matched, newBuf) /\\ UNCHANGED <<readRows, readPreds>>"
                 } else {
@@ -1299,11 +1305,15 @@ pub fn generate_model(input: &ModelInput, tree: &ProgramTree) -> GeneratedModel 
                 ));
             }
             SqlOp::Delete { table, .. } => {
-                let ser_upd = if uses_ser {
-                    "LET newEdges == rwEdges \\cup RwOnWrite(p, t, matched, newBuf) IN IF t.iso = \"ser\" /\\ SsiWriteConflict(p, newEdges) THEN Go(p, \"err:40001\", AbortTx(t)) /\\ DbSame /\\ UNCHANGED <<effects, readRows, readPreds, wroteRows, rwEdges>> ELSE "
+                let ser_upd_owned = if uses_ser {
+                    format!(
+                        "LET newEdges == rwEdges \\cup RwOnWrite(p, t, matched, newBuf) IN IF t.iso = \"ser\" /\\ SsiWriteConflict(p, newEdges) THEN Go(p, \"err:40001\", AbortTx(t)) /\\ DbSame /\\ UNCHANGED <<effects, readRows, readPreds, wroteRows, rwEdges>>{} ELSE ",
+                        sp_unch
+                    )
                 } else {
-                    ""
+                    String::new()
                 };
+                let ser_upd = ser_upd_owned.as_str();
                 let ser_post = if uses_ser {
                     " /\\ wroteRows' = [wroteRows EXCEPT ![p] = @ \\cup matched] /\\ rwEdges' = rwEdges \\cup RwOnWrite(p, t, matched, newBuf) /\\ UNCHANGED <<readRows, readPreds>>"
                 } else {
@@ -1425,8 +1435,8 @@ pub fn generate_model(input: &ModelInput, tree: &ProgramTree) -> GeneratedModel 
                         };
                         let ser_ins_check = if uses_ser {
                             format!(
-                                "LET newEdges == rwEdges \\cup RwOnWrite(p, t, {}, newBuf) IN IF t.iso = \"ser\" /\\ SsiWriteConflict(p, newEdges) THEN Go(p, \"err:40001\", AbortTx(t)) /\\ DbSame /\\ UNCHANGED <<effects, readRows, readPreds, wroteRows, rwEdges>> ELSE ",
-                                rks_set
+                                "LET newEdges == rwEdges \\cup RwOnWrite(p, t, {}, newBuf) IN IF t.iso = \"ser\" /\\ SsiWriteConflict(p, newEdges) THEN Go(p, \"err:40001\", AbortTx(t)) /\\ DbSame /\\ UNCHANGED <<effects, readRows, readPreds, wroteRows, rwEdges>>{} ELSE ",
+                                rks_set, sp_unch
                             )
                         } else {
                             String::new()
@@ -1509,8 +1519,8 @@ pub fn generate_model(input: &ModelInput, tree: &ProgramTree) -> GeneratedModel 
                     };
                     let ser_ins_check = if uses_ser {
                         format!(
-                            "LET newEdges == rwEdges \\cup RwOnWrite(p, t, {{{}}}, newBuf) IN IF t.iso = \"ser\" /\\ SsiWriteConflict(p, newEdges) THEN Go(p, \"err:40001\", AbortTx(t)) /\\ DbSame /\\ UNCHANGED <<effects, readRows, readPreds, wroteRows, rwEdges>> ELSE ",
-                            rk
+                            "LET newEdges == rwEdges \\cup RwOnWrite(p, t, {{{}}}, newBuf) IN IF t.iso = \"ser\" /\\ SsiWriteConflict(p, newEdges) THEN Go(p, \"err:40001\", AbortTx(t)) /\\ DbSame /\\ UNCHANGED <<effects, readRows, readPreds, wroteRows, rwEdges>>{} ELSE ",
+                            rk, sp_unch
                         )
                     } else {
                         String::new()
@@ -1723,7 +1733,7 @@ pub fn generate_model(input: &ModelInput, tree: &ProgramTree) -> GeneratedModel 
             if matches!(n.op, SqlOp::Commit) {
                 for (obs, &child_id) in &n.kids {
                     if obs == "ok" {
-                        if let Some(child) = tree.nodes.get(child_id) {
+                        if let Some(child) = child_id.checked_sub(1).and_then(|i| tree.nodes.get(i)) {
                             if matches!(child.op, SqlOp::Disconnect) {
                                 committed_done_ids.push(child_id.to_string());
                             }
@@ -1736,6 +1746,70 @@ pub fn generate_model(input: &ModelInput, tree: &ProgramTree) -> GeneratedModel 
             "CommittedDoneNodes == {{{}}}\n",
             committed_done_ids.join(", ")
         ));
+
+        // Compute ACID-exact committed-write count for each Disconnect node in the learned ProgramTree
+        // (autocommit writes count immediately; transactional writes count only on COMMIT -> ok,
+        // and are discarded on ROLLBACK / error / disconnect).
+        let mut write_buckets: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+        {
+            let mut stack: Vec<(usize, usize, bool, usize)> = tree
+                .roots
+                .values()
+                .map(|&rid| (rid, 0, false, 0))
+                .collect();
+            let mut visited: BTreeSet<(usize, usize, bool, usize)> = BTreeSet::new();
+            while let Some((nid, comm_w, in_tx, tx_w)) = stack.pop() {
+                if !visited.insert((nid, comm_w, in_tx, tx_w)) {
+                    continue;
+                }
+                if let Some(node) = nid.checked_sub(1).and_then(|i| tree.nodes.get(i)) {
+                    if matches!(node.op, SqlOp::Disconnect) {
+                        write_buckets.entry(comm_w).or_default().push(nid.to_string());
+                        continue;
+                    }
+                    let is_mut = matches!(
+                        node.op,
+                        SqlOp::Update { .. }
+                            | SqlOp::Insert { .. }
+                            | SqlOp::Delete { .. }
+                            | SqlOp::CteUpdateInsert { .. }
+                    );
+                    for (obs, &kid) in &node.kids {
+                        let (nc, ni, nt) = match &node.op {
+                            SqlOp::Begin { .. } => (comm_w, true, 0),
+                            SqlOp::Commit => {
+                                if obs == "ok" {
+                                    (comm_w + tx_w, false, 0)
+                                } else {
+                                    (comm_w, false, 0)
+                                }
+                            }
+                            SqlOp::Rollback => (comm_w, false, 0),
+                            _ if is_mut => {
+                                let did_write = obs != "n0"
+                                    && obs != "rows:0"
+                                    && !obs.starts_with("err:")
+                                    && obs != "crashed";
+                                if in_tx {
+                                    if obs.starts_with("err:") || obs == "crashed" {
+                                        (comm_w, in_tx, 0)
+                                    } else {
+                                        (comm_w, true, tx_w + usize::from(did_write))
+                                    }
+                                } else {
+                                    (comm_w + usize::from(did_write), false, 0)
+                                }
+                            }
+                            _ => (comm_w, in_tx, tx_w),
+                        };
+                        stack.push((kid, nc, ni, nt));
+                    }
+                }
+            }
+        }
+        for (wcnt, ids) in &write_buckets {
+            out.push_str(&format!("WriteNodes_{} == {{{}}}\n", wcnt, ids.join(", ")));
+        }
 
         let mut baseline_exprs: Vec<String> = Vec::new();
         for baseline in &input.serial_baselines {
@@ -1785,6 +1859,19 @@ pub fn generate_model(input: &ModelInput, tree: &ProgramTree) -> GeneratedModel 
                         table_conj.push(format!("(pc[{}] \\in CommittedDoneNodes)", tla_str(actor)));
                     } else {
                         table_conj.push(format!("(pc[{}] \\notin CommittedDoneNodes)", tla_str(actor)));
+                    }
+                }
+            }
+            if !baseline.writes.is_empty() {
+                for (actor, &wcnt) in &baseline.writes {
+                    if write_buckets.contains_key(&wcnt) {
+                        table_conj.push(format!(
+                            "(pc[{}] \\in WriteNodes_{})",
+                            tla_str(actor),
+                            wcnt
+                        ));
+                    } else {
+                        table_conj.push("FALSE".into());
                     }
                 }
             }
