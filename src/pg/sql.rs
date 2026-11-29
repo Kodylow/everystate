@@ -211,7 +211,22 @@ fn eval_val(expr: &Expr, params: &[Option<String>]) -> Result<Val, String> {
             other => Err(format!("unary minus on {:?}", other)),
         },
         Expr::Cast { expr, .. } => eval_val(expr, params),
-        Expr::Cast { expr, .. } => eval_val(expr, params),
+        Expr::Function(f) => {
+            let fname = f
+                .name
+                .0
+                .last()
+                .map(|i| i.value.to_lowercase())
+                .unwrap_or_default();
+            if matches!(
+                fname.as_str(),
+                "now" | "current_timestamp" | "clock_timestamp" | "statement_timestamp" | "transaction_timestamp"
+            ) {
+                Ok(Val::Str("__now__".into()))
+            } else {
+                Err(format!("unsupported function in value position: {}", f))
+            }
+        }
         Expr::Nested(inner) => eval_val(inner, params),
         other => Err(format!("expected literal/param, got: {}", other)),
     }
@@ -511,7 +526,52 @@ fn classify_stmt(stmt: Statement, raw_sql: &str, params: &[Option<String>]) -> S
         }
         Statement::Insert(ins) => {
             let tname = table_name(&ins.table_name);
-            let cols: Vec<String> = ins.columns.iter().map(|c| c.value.to_lowercase()).collect();
+            let raw_cols: Vec<String> = ins.columns.iter().map(|c| c.value.to_lowercase()).collect();
+            let source = match ins.source {
+                Some(q) => q,
+                None => {
+                    return SqlOp::Unmodelled {
+                        sql: raw_sql.to_string(),
+                        reason: "INSERT without VALUES".into(),
+                    };
+                }
+            };
+            // Parse VALUES first (filtering out `DEFAULT` placeholders like Drizzle's `values (default, $1, $2)`)
+            let mut cols = Vec::new();
+            let mut values = Vec::new();
+            let mut inserted_map: std::collections::HashMap<String, Val> = std::collections::HashMap::new();
+            match *source.body {
+                SetExpr::Values(Values { rows, .. }) if rows.len() == 1 => {
+                    for (i, e) in rows[0].iter().enumerate() {
+                        let is_default = matches!(e, Expr::Identifier(id) if id.value.eq_ignore_ascii_case("default"));
+                        if is_default {
+                            // Skip DEFAULT column so model.rs uses column default / auto-sequence PK
+                            continue;
+                        }
+                        match eval_val(e, params) {
+                            Ok(v) => {
+                                if let Some(c) = raw_cols.get(i) {
+                                    cols.push(c.clone());
+                                    inserted_map.insert(c.clone(), v.clone());
+                                }
+                                values.push(v);
+                            }
+                            Err(reason) => {
+                                return SqlOp::Unmodelled {
+                                    sql: raw_sql.to_string(),
+                                    reason,
+                                };
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    return SqlOp::Unmodelled {
+                        sql: raw_sql.to_string(),
+                        reason: "multi-row or SELECT-based INSERT is not modelled".into(),
+                    };
+                }
+            }
             let on_conflict = match ins.on {
                 None => ConflictAction::Error,
                 Some(sqlparser::ast::OnInsert::OnConflict(OnConflict {
@@ -533,7 +593,22 @@ fn classify_stmt(stmt: Statement, raw_sql: &str, params: &[Option<String>]) -> S
                                 };
                             }
                         };
-                        match parse_expr_ir(&a.value, params) {
+                        // Resolve `EXCLUDED.<col>` against inserted row values
+                        let ir = if let Expr::CompoundIdentifier(parts) = &a.value {
+                            if parts.len() == 2 && parts[0].value.eq_ignore_ascii_case("excluded") {
+                                let ec = parts[1].value.to_lowercase();
+                                if let Some(v) = inserted_map.get(&ec) {
+                                    Ok(ExprIr::Lit(v.clone()))
+                                } else {
+                                    Err(format!("EXCLUDED.{} not found in INSERT values", ec))
+                                }
+                            } else {
+                                parse_expr_ir(&a.value, params)
+                            }
+                        } else {
+                            parse_expr_ir(&a.value, params)
+                        };
+                        match ir {
                             Ok(ir) => sets.push((col, ir)),
                             Err(reason) => {
                                 return SqlOp::Unmodelled {
@@ -549,38 +624,6 @@ fn classify_stmt(stmt: Statement, raw_sql: &str, params: &[Option<String>]) -> S
                     return SqlOp::Unmodelled {
                         sql: raw_sql.to_string(),
                         reason: "unsupported ON CONFLICT clause".into(),
-                    };
-                }
-            };
-            let source = match ins.source {
-                Some(q) => q,
-                None => {
-                    return SqlOp::Unmodelled {
-                        sql: raw_sql.to_string(),
-                        reason: "INSERT without VALUES".into(),
-                    };
-                }
-            };
-            let values = match *source.body {
-                SetExpr::Values(Values { rows, .. }) if rows.len() == 1 => {
-                    let mut out = Vec::with_capacity(rows[0].len());
-                    for e in &rows[0] {
-                        match eval_val(e, params) {
-                            Ok(v) => out.push(v),
-                            Err(reason) => {
-                                return SqlOp::Unmodelled {
-                                    sql: raw_sql.to_string(),
-                                    reason,
-                                };
-                            }
-                        }
-                    }
-                    out
-                }
-                _ => {
-                    return SqlOp::Unmodelled {
-                        sql: raw_sql.to_string(),
-                        reason: "multi-row or SELECT-based INSERT is not modelled".into(),
                     };
                 }
             };

@@ -361,6 +361,7 @@ impl Scheduler {
 
     /// Runs all remaining active actors to completion round-robin, stepping around lock-blocked ones.
     pub fn finish_all(&self, admin: &mut postgres::Client) -> Result<(), String> {
+        let mut idle_ticks = 0u32;
         for _ in 0..5000 {
             let candidates: Vec<(String, bool, bool)> = {
                 let g = self.inner.lock().unwrap();
@@ -373,6 +374,7 @@ impl Scheduler {
                     .map(|c| (c.actor.clone(), c.parked.is_some(), c.inflight))
                     .collect()
             };
+            let any_inflight = candidates.iter().any(|(_, _, inflight)| *inflight);
             let mut progressed = false;
             for (actor, parked, inflight) in candidates {
                 if inflight || !parked {
@@ -381,7 +383,16 @@ impl Scheduler {
                 let _ = self.step_actor(&actor, GateDecision::Release, admin, true)?;
                 progressed = true;
             }
-            if !progressed {
+            if progressed {
+                idle_ticks = 0;
+            } else {
+                if !any_inflight {
+                    idle_ticks += 1;
+                    // Pooled connections (pg.Pool, pgxpool, SQLAlchemy QueuePool) stay open and idle after COMMIT.
+                    if idle_ticks >= 25 {
+                        return Ok(());
+                    }
+                }
                 thread::sleep(Duration::from_millis(5));
             }
         }
@@ -562,14 +573,35 @@ fn parse_bind(body: &[u8]) -> (String, String, Vec<Option<String>>) {
     (portal.into(), stmt.into(), params)
 }
 
-fn parse_data_row(body: &[u8]) -> Vec<Option<String>> {
+fn parse_row_desc(body: &[u8]) -> Vec<(u32, u16)> {
+    if body.len() < 2 {
+        return vec![];
+    }
+    let ncols = u16::from_be_bytes([body[0], body[1]]) as usize;
+    let mut rest = &body[2..];
+    let mut cols = Vec::with_capacity(ncols);
+    for _ in 0..ncols {
+        let (_, after_name) = parse_cstr(rest);
+        if after_name.len() < 18 {
+            break;
+        }
+        // table_oid(4) + attr_num(2) + type_oid(4) + type_size(2) + type_mod(4) + fmt_code(2)
+        let type_oid = u32::from_be_bytes([after_name[6], after_name[7], after_name[8], after_name[9]]);
+        let fmt = u16::from_be_bytes([after_name[16], after_name[17]]);
+        cols.push((type_oid, fmt));
+        rest = &after_name[18..];
+    }
+    cols
+}
+
+fn parse_data_row(body: &[u8], col_desc: &[(u32, u16)]) -> Vec<Option<String>> {
     if body.len() < 2 {
         return vec![];
     }
     let ncols = u16::from_be_bytes([body[0], body[1]]) as usize;
     let mut rest = &body[2..];
     let mut row = Vec::with_capacity(ncols);
-    for _ in 0..ncols {
+    for i in 0..ncols {
         if rest.len() < 4 {
             break;
         }
@@ -582,8 +614,30 @@ fn parse_data_row(body: &[u8]) -> Vec<Option<String>> {
             if rest.len() < n {
                 break;
             }
-            row.push(Some(String::from_utf8_lossy(&rest[..n]).to_string()));
+            let bytes = &rest[..n];
             rest = &rest[n..];
+            let (oid, fmt) = col_desc.get(i).copied().unwrap_or((0, 0));
+            // Normalize wall-clock timestamp/date columns (OID 1114, 1184, 1082) in oracle
+            // observations so `DEFAULT NOW()` / `updated_at = NOW()` never cause false nondeterminism.
+            let val = if oid == 1114 || oid == 1184 || oid == 1082 {
+                "__now__".to_string()
+            } else if fmt == 1 {
+                match (oid, bytes.len()) {
+                    (16, 1) => format!("{}", bytes[0] != 0),
+                    (21, 2) => format!("{}", i16::from_be_bytes([bytes[0], bytes[1]])),
+                    (23, 4) => format!("{}", i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])),
+                    (20, 8) => format!(
+                        "{}",
+                        i64::from_be_bytes([
+                            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+                        ])
+                    ),
+                    _ => String::from_utf8_lossy(bytes).to_string(),
+                }
+            } else {
+                String::from_utf8_lossy(bytes).to_string()
+            };
+            row.push(Some(val));
         }
     }
     row
@@ -622,13 +676,15 @@ fn relay_until_ready(
     is_select: bool,
 ) -> std::io::Result<Obs> {
     let mut rows: Vec<Vec<Option<String>>> = Vec::new();
+    let mut col_desc: Vec<(u32, u16)> = Vec::new();
     let mut cmd_obs: Option<Obs> = None;
     let mut err_code: Option<String> = None;
     loop {
         let (tag, body) = read_fe_msg(upstream)?;
         write_msg(client, tag, &body)?;
         match tag {
-            b'D' => rows.push(parse_data_row(&body)),
+            b'T' => col_desc = parse_row_desc(&body),
+            b'D' => rows.push(parse_data_row(&body, &col_desc)),
             b'C' => cmd_obs = Some(parse_command_tag(&body)),
             b'E' => err_code = Some(parse_error_code(&body)),
             b'Z' => {
@@ -658,7 +714,7 @@ fn handle_conn(mut client: TcpStream, upstream_addr: &str, sched: Arc<Scheduler>
         let body_len = len.saturating_sub(4) as usize;
         let mut body = vec![0u8; body_len];
         client.read_exact(&mut body)?;
-        if len == 8 && body == 80877103u32.to_be_bytes() {
+        if len == 8 && (body == 80877103u32.to_be_bytes() || body == 80877104u32.to_be_bytes()) {
             client.write_all(b"N")?;
             client.flush()?;
             continue;
@@ -781,7 +837,7 @@ fn handle_conn(mut client: TcpStream, upstream_addr: &str, sched: Arc<Scheduler>
                 portals.insert(portal, (stmt_name, params));
                 buffered_ext.push((tag, body));
             }
-            b'D' | b'C' => {
+            b'D' | b'C' | b'H' => {
                 buffered_ext.push((tag, body));
             }
             b'E' => {

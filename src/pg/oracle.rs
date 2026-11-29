@@ -136,6 +136,8 @@ pub fn introspect_tables(
                 ColType::Int
             } else if dtype.contains("bool") {
                 ColType::Bool
+            } else if dtype.contains("timestamp") || dtype == "date" {
+                ColType::Timestamp
             } else {
                 ColType::Text
             };
@@ -160,6 +162,7 @@ pub fn introspect_tables(
                     (None, _) => Val::Null,
                     (Some(s), ColType::Int) => Val::Int(s.parse().unwrap_or(0)),
                     (Some(s), ColType::Bool) => Val::Bool(s == "t" || s == "true"),
+                    (Some(_), ColType::Timestamp) => Val::Str("__now__".into()),
                     (Some(s), ColType::Text) => Val::Str(s),
                 };
                 map.insert(cname.clone(), val);
