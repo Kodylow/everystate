@@ -6,8 +6,11 @@
 //! connection-registration handshake so the proxy maps each request to its actor with zero code
 //! changes to the application.
 
-use crate::pg::model::InvariantSpec;
-use crate::pg::oracle::{drive_run, run_oracle, OracleReport, VerdictKind, Workload};
+use crate::pg::model::{InvariantSpec, SerialBaseline};
+use crate::pg::oracle::{
+    compute_committed_actors, detect_seq_tables, drive_run, introspect_tables, run_oracle,
+    serial_baselines_match, OracleReport, VerdictKind, Workload,
+};
 use crate::pg::proxy::{ProxyServer, StepRecord};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
@@ -41,6 +44,8 @@ pub struct AppScenarioSpec {
     pub allow_crash: bool,
     #[serde(default)]
     pub detect_deadlocks: bool,
+    #[serde(default)]
+    pub auto_serializability: bool,
     pub requests: Vec<HttpRequestSpec>,
     /// Optional SQL query returning violation messages (0 rows = ok; any row = violation text).
     #[serde(default)]
@@ -58,6 +63,8 @@ pub struct SavedRepro {
     pub spec: AppScenarioSpec,
     pub schedule: Vec<String>,
     pub property: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub serial_baselines: Vec<SerialBaseline>,
 }
 
 pub struct AppWorkload {
@@ -179,6 +186,9 @@ impl Workload for AppWorkload {
     fn detect_deadlocks(&self) -> bool {
         self.spec.detect_deadlocks
     }
+    fn auto_serializability(&self) -> bool {
+        self.spec.auto_serializability
+    }
     fn reset_db(&self, admin: &mut postgres::Client) -> Result<(), String> {
         admin
             .batch_execute(&self.spec.setup_sql)
@@ -246,11 +256,16 @@ pub fn run_app_spec(
     upstream_addr: &str,
     save_repro_path: Option<&str>,
     report_path: Option<&str>,
+    auto_mode: bool,
 ) -> Result<OracleReport, String> {
     let raw = std::fs::read_to_string(spec_path)
         .map_err(|e| format!("read spec {}: {}", spec_path, e))?;
-    let spec: AppScenarioSpec =
+    let mut spec: AppScenarioSpec =
         serde_json::from_str(&raw).map_err(|e| format!("parse spec {}: {}", spec_path, e))?;
+    if auto_mode {
+        spec.auto_serializability = true;
+        spec.detect_deadlocks = true;
+    }
     let wl = AppWorkload::new(spec.clone());
     let rep = run_oracle(&wl, admin_dsn, upstream_addr, 30)?;
     if rep.verdict == VerdictKind::Race {
@@ -259,6 +274,7 @@ pub fn run_app_spec(
                 spec: spec.clone(),
                 schedule: rep.schedule.clone(),
                 property: rep.property.clone(),
+                serial_baselines: rep.serial_baselines.clone(),
             };
             let json = serde_json::to_string_pretty(&saved).map_err(|e| e.to_string())?;
             std::fs::write(out_path, json).map_err(|e| e.to_string())?;
@@ -280,6 +296,8 @@ pub fn run_saved_repro(
     let saved: SavedRepro =
         serde_json::from_str(&raw).map_err(|e| format!("parse repro {}: {}", repro_path, e))?;
     let is_dl = saved.property.as_deref() == Some("NoDeadlock");
+    let is_ser = saved.property.as_deref() == Some("Serializability");
+    let tables_names = saved.spec.tables.clone();
     let wl = AppWorkload::new(saved.spec);
     let mut out = drive_run(&wl, admin_dsn, upstream_addr, None, Some(&saved.schedule))?;
     if is_dl
@@ -291,6 +309,24 @@ pub fn run_saved_repro(
     {
         out.violations
             .push("PostgreSQL deadlock detected (SQLSTATE 40P01)".into());
+    }
+    if is_ser && out.violations.is_empty() && !saved.serial_baselines.is_empty() {
+        let mut admin = postgres::Client::connect(admin_dsn, postgres::NoTls)
+            .map_err(|e| format!("admin connect: {}", e))?;
+        let tables = introspect_tables(&mut admin, &tables_names)?;
+        let seq_tables = detect_seq_tables(&mut admin, &tables);
+        if !serial_baselines_match(
+            &out.final_db,
+            &compute_committed_actors(&out.steps_by_actor),
+            &saved.serial_baselines,
+            &tables,
+            &seq_tables,
+        ) {
+            out.violations.push(
+                "Non-serializable outcome: concurrent final DB / commit outcomes differ from all serial orderings"
+                    .into(),
+            );
+        }
     }
     Ok((!out.violations.is_empty(), out.violations, out.log))
 }

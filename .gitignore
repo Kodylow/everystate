@@ -4,3 +4,4 @@ dist
 target
 native/
 .claude/worktrees/
+generated-artifacts/

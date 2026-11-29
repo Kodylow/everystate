@@ -1,0 +1,31 @@
+{
+  "name": "cte-move-credits-fixed",
+  "app_cmd": [
+    "env",
+    "NODE_PATH=/tmp/eval-node-deps/node_modules",
+    "node",
+    "eval/apps/node_eval_server.cjs"
+  ],
+  "app_port": 19204,
+  "health_path": "/health",
+  "setup_sql": "DROP TABLE IF EXISTS transfers, wallets;CREATE TABLE wallets (id INT PRIMARY KEY, balance INT NOT NULL);CREATE TABLE transfers (id SERIAL PRIMARY KEY, wallet_id INT NOT NULL, amount INT NOT NULL);INSERT INTO wallets VALUES (1, 100);",
+  "tables": [
+    "wallets",
+    "transfers"
+  ],
+  "invariants": [],
+  "requests": [
+    {
+      "actor": "conn1",
+      "method": "POST",
+      "path": "/fixed/cte-move-credits",
+      "body": "{\"wallet_id\": 1, \"amount\": 80}"
+    },
+    {
+      "actor": "conn2",
+      "method": "POST",
+      "path": "/fixed/cte-move-credits",
+      "body": "{\"wallet_id\": 1, \"amount\": 80}"
+    }
+  ]
+}

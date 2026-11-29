@@ -1,0 +1,28 @@
+{
+  "name": "sqlalchemy-savepoint-retry-buggy",
+  "app_cmd": [
+    "python3",
+    "eval/apps/py_eval_server.py"
+  ],
+  "app_port": 19121,
+  "health_path": "/health",
+  "setup_sql": "DROP TABLE IF EXISTS credit_wallets;CREATE TABLE credit_wallets (id INT PRIMARY KEY, balance INT NOT NULL);INSERT INTO credit_wallets VALUES (1, 100);",
+  "tables": [
+    "credit_wallets"
+  ],
+  "invariants": [],
+  "requests": [
+    {
+      "actor": "conn1",
+      "method": "POST",
+      "path": "/buggy/sqlalchemy-savepoint-retry",
+      "body": "{\"wallet_id\": 1, \"debit\": 80}"
+    },
+    {
+      "actor": "conn2",
+      "method": "POST",
+      "path": "/buggy/sqlalchemy-savepoint-retry",
+      "body": "{\"wallet_id\": 1, \"debit\": 80}"
+    }
+  ]
+}

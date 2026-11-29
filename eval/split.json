@@ -1,0 +1,19 @@
+{
+  "seed": 42,
+  "train": [
+    "join-org-seat-check",
+    "multirow-order-items",
+    "pgx-binary-escrow",
+    "session-upsert-race",
+    "subquery-coupon-limit",
+    "update-from-batch-claim"
+  ],
+  "test": [
+    "case-when-tier-upgrade",
+    "coalesce-wallet-topup",
+    "cte-move-credits",
+    "drizzle-uuid-invite",
+    "pgx-deadlock-swap",
+    "sqlalchemy-savepoint-retry"
+  ]
+}

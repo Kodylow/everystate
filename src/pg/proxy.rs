@@ -617,10 +617,12 @@ fn parse_data_row(body: &[u8], col_desc: &[(u32, u16)]) -> Vec<Option<String>> {
             let bytes = &rest[..n];
             rest = &rest[n..];
             let (oid, fmt) = col_desc.get(i).copied().unwrap_or((0, 0));
-            // Normalize wall-clock timestamp/date columns (OID 1114, 1184, 1082) in oracle
-            // observations so `DEFAULT NOW()` / `updated_at = NOW()` never cause false nondeterminism.
+            // Normalize wall-clock timestamps (OID 1114/1184/1082) and UUIDs (OID 2950 / UUID text)
+            // in oracle observations without altering bytes forwarded to the application.
             let val = if oid == 1114 || oid == 1184 || oid == 1082 {
                 "__now__".to_string()
+            } else if oid == 2950 {
+                "__uuid__".to_string()
             } else if fmt == 1 {
                 match (oid, bytes.len()) {
                     (16, 1) => format!("{}", bytes[0] != 0),
@@ -635,7 +637,12 @@ fn parse_data_row(body: &[u8], col_desc: &[(u32, u16)]) -> Vec<Option<String>> {
                     _ => String::from_utf8_lossy(bytes).to_string(),
                 }
             } else {
-                String::from_utf8_lossy(bytes).to_string()
+                let s = String::from_utf8_lossy(bytes).to_string();
+                if crate::pg::oracle::is_uuid_like(&s) {
+                    "__uuid__".to_string()
+                } else {
+                    s
+                }
             };
             row.push(Some(val));
         }

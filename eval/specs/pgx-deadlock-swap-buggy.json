@@ -1,0 +1,27 @@
+{
+  "name": "pgx-deadlock-swap-buggy",
+  "app_cmd": [
+    "/tmp/eval-go-server"
+  ],
+  "app_port": 19112,
+  "health_path": "/health",
+  "setup_sql": "DROP TABLE IF EXISTS vaults;CREATE TABLE vaults (id INT PRIMARY KEY, balance INT NOT NULL);INSERT INTO vaults VALUES (1, 100), (2, 100);",
+  "tables": [
+    "vaults"
+  ],
+  "invariants": [],
+  "requests": [
+    {
+      "actor": "conn1",
+      "method": "POST",
+      "path": "/buggy/pgx-deadlock-swap",
+      "body": "{\"from\": 1, \"to\": 2, \"amt\": 20}"
+    },
+    {
+      "actor": "conn2",
+      "method": "POST",
+      "path": "/buggy/pgx-deadlock-swap",
+      "body": "{\"from\": 2, \"to\": 1, \"amt\": 30}"
+    }
+  ]
+}

@@ -61,6 +61,7 @@ pub fn run_race_cli(args: &[String]) -> i32 {
     let mut repro_path: Option<String> = None;
     let mut save_repro: Option<String> = None;
     let mut report_path: Option<String> = None;
+    let mut auto_mode = false;
     let mut json_out = false;
 
     let mut i = 0;
@@ -68,6 +69,10 @@ pub fn run_race_cli(args: &[String]) -> i32 {
         match args[i].as_str() {
             "--hermitage" => {
                 hermitage_mode = true;
+                i += 1;
+            }
+            "--auto" => {
+                auto_mode = true;
                 i += 1;
             }
             "--filter" if i + 1 < args.len() => {
@@ -104,7 +109,7 @@ pub fn run_race_cli(args: &[String]) -> i32 {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage:\n  everystate race --hermitage [--filter <substr>] [--dsn ...] [--upstream ...]\n  everystate race --spec <scenario.json> [--save-repro <repro.json>] [--json]\n  everystate race --repro <repro.json>"
+                    "Usage:\n  everystate race --hermitage [--filter <substr>] [--dsn ...] [--upstream ...]\n  everystate race --spec <scenario.json> [--auto] [--save-repro <repro.json>] [--report <trace.html>] [--json]\n  everystate race --repro <repro.json>"
                 );
                 return 0;
             }
@@ -162,6 +167,7 @@ pub fn run_race_cli(args: &[String]) -> i32 {
             &upstream,
             save_repro.as_deref(),
             report_path.as_deref(),
+            auto_mode,
         ) {
             Ok(rep) => {
                 if json_out {

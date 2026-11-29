@@ -1,0 +1,28 @@
+{
+  "name": "pgx-binary-escrow-fixed",
+  "app_cmd": [
+    "/tmp/eval-go-server"
+  ],
+  "app_port": 19211,
+  "health_path": "/health",
+  "setup_sql": "DROP TABLE IF EXISTS escrow_holds, escrow_accounts;CREATE TABLE escrow_accounts (id INT PRIMARY KEY, balance INT NOT NULL);CREATE TABLE escrow_holds (id SERIAL PRIMARY KEY, account_id INT NOT NULL, amount INT NOT NULL);INSERT INTO escrow_accounts VALUES (1, 100);",
+  "tables": [
+    "escrow_accounts",
+    "escrow_holds"
+  ],
+  "invariants": [],
+  "requests": [
+    {
+      "actor": "conn1",
+      "method": "POST",
+      "path": "/fixed/pgx-binary-escrow",
+      "body": "{\"account_id\": 1, \"hold\": 80}"
+    },
+    {
+      "actor": "conn2",
+      "method": "POST",
+      "path": "/fixed/pgx-binary-escrow",
+      "body": "{\"account_id\": 1, \"hold\": 80}"
+    }
+  ]
+}

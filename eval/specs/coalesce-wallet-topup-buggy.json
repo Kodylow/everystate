@@ -1,0 +1,30 @@
+{
+  "name": "coalesce-wallet-topup-buggy",
+  "app_cmd": [
+    "env",
+    "NODE_PATH=/tmp/eval-node-deps/node_modules",
+    "node",
+    "eval/apps/node_eval_server.cjs"
+  ],
+  "app_port": 19102,
+  "health_path": "/health",
+  "setup_sql": "DROP TABLE IF EXISTS ledger_entries;CREATE TABLE ledger_entries (id SERIAL PRIMARY KEY, user_id INT NOT NULL, amount INT NOT NULL);INSERT INTO ledger_entries (user_id, amount) VALUES (1, 100);",
+  "tables": [
+    "ledger_entries"
+  ],
+  "invariants": [],
+  "requests": [
+    {
+      "actor": "conn1",
+      "method": "POST",
+      "path": "/buggy/coalesce-wallet-topup",
+      "body": "{\"user_id\": 1, \"debit\": 80}"
+    },
+    {
+      "actor": "conn2",
+      "method": "POST",
+      "path": "/buggy/coalesce-wallet-topup",
+      "body": "{\"user_id\": 1, \"debit\": 80}"
+    }
+  ]
+}
