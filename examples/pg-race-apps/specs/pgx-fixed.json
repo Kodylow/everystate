@@ -1,0 +1,15 @@
+{
+  "name": "replit-go-pgx-fixed",
+  "app_cmd": ["env", "PGX_MODE=fixed", "/tmp/replit-go-pgx-server"],
+  "app_port": 18090,
+  "setup_sql": "DROP TABLE IF EXISTS allocations, quotas CASCADE; CREATE TABLE quotas (id int primary key, active int not null, max_active int not null); CREATE TABLE allocations (id serial primary key, org_id int not null, status text not null); INSERT INTO quotas VALUES (1, 0, 1);",
+  "tables": ["quotas", "allocations"],
+  "invariants": [
+    { "Custom": { "name": "QuotaWithinLimit", "expr": "db[\"quotas:1\"].active <= db[\"quotas:1\"].max_active" } }
+  ],
+  "requests": [
+    { "actor": "deploy1", "method": "POST", "path": "/reserve", "body": "{\"org_id\":1}" },
+    { "actor": "deploy2", "method": "POST", "path": "/reserve", "body": "{\"org_id\":1}" }
+  ],
+  "real_check_sql": "SELECT 'Go pgx quota oversell: active=' || active || ' > max_active=' || max_active FROM quotas WHERE active > max_active"
+}

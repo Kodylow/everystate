@@ -1,0 +1,10 @@
+{
+  "name": "replit-drizzle-express-example",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "drizzle-orm": "^0.38.0",
+    "express": "^4.21.0",
+    "pg": "^8.13.0"
+  }
+}

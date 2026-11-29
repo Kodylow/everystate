@@ -1,0 +1,15 @@
+{
+  "name": "replit-drizzle-express-fixed",
+  "app_cmd": ["env", "DRIZZLE_MODE=fixed", "node", "/root/everystate/examples/pg-race-apps/replit-drizzle-express/server.mjs"],
+  "app_port": 18089,
+  "setup_sql": "DROP TABLE IF EXISTS seat_grants, workspaces CASCADE; CREATE TABLE workspaces (id serial primary key, name text not null, seats_used int not null, seat_limit int not null, updated_at timestamp not null default now()); CREATE TABLE seat_grants (id serial primary key, workspace_id int not null, member_email text not null, created_at timestamp not null default now()); INSERT INTO workspaces (id, name, seats_used, seat_limit) VALUES (1, 'Replit Team', 0, 1);",
+  "tables": ["workspaces", "seat_grants"],
+  "invariants": [
+    { "Custom": { "name": "SeatsWithinLimit", "expr": "Cardinality({rk \\in TableSet_seat_grants : db[rk].exists}) <= db[\"workspaces:1\"].seat_limit" } }
+  ],
+  "requests": [
+    { "actor": "alice", "method": "POST", "path": "/allocate", "body": "{\"workspace_id\":1,\"member_email\":\"alice@replit.com\"}" },
+    { "actor": "bob", "method": "POST", "path": "/allocate", "body": "{\"workspace_id\":1,\"member_email\":\"bob@replit.com\"}" }
+  ],
+  "real_check_sql": "SELECT 'Drizzle seat oversell: ' || COUNT(*) || ' grants for seat_limit=1' FROM seat_grants WHERE workspace_id = 1 HAVING COUNT(*) > 1"
+}

@@ -101,6 +101,7 @@ impl AppWorkload {
             .env("PGUSER", "postgres")
             .env("PGPASSWORD", "postgres")
             .env("PGDATABASE", "shop")
+            .env("PGSSLMODE", "disable")
             .env(
                 "DATABASE_URL",
                 format!("postgresql://postgres:postgres@127.0.0.1:{}/shop", proxy_port),

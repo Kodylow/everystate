@@ -27,6 +27,7 @@ pub enum ColType {
     Int,
     Text,
     Bool,
+    Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -104,6 +105,7 @@ fn default_val(ty: ColType) -> String {
         ColType::Int => "0".into(),
         ColType::Text => tla_str(""),
         ColType::Bool => "FALSE".into(),
+        ColType::Timestamp => tla_str("__now__"),
     }
 }
 
@@ -171,7 +173,21 @@ pub fn generate_model(input: &ModelInput, tree: &ProgramTree) -> GeneratedModel 
         row_keys_by_table.insert(t.name.clone(), rks);
     }
 
-    // Add rows introduced by INSERT statements
+    // Add rows introduced by INSERT statements (including auto-increment SERIAL/IDENTITY PKs)
+    let mut seq_init: BTreeMap<String, i64> = BTreeMap::new();
+    let mut auto_insert_counts: BTreeMap<String, i64> = BTreeMap::new();
+    for t in &input.tables {
+        let max_pk = t
+            .initial_rows
+            .iter()
+            .filter_map(|r| match r.get(&t.pk_col) {
+                Some(Val::Int(i)) => Some(*i),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+        seq_init.insert(t.name.clone(), max_pk + 1);
+    }
     for node in &tree.nodes {
         if let SqlOp::Insert {
             table,
@@ -194,17 +210,40 @@ pub fn generate_model(input: &ModelInput, tree: &ProgramTree) -> GeneratedModel 
                         }
                     }
                 }
-                let pk = row_vals
-                    .get(&ts.pk_col)
-                    .map(pk_str)
-                    .unwrap_or_else(|| "0".into());
-                let rk = format!("{}:{}", table, pk);
+                if let Some(pk_val) = row_vals.get(&ts.pk_col) {
+                    let pk = pk_str(pk_val);
+                    let rk = format!("{}:{}", table, pk);
+                    if !initial_row_map.contains_key(&rk) {
+                        row_keys_by_table
+                            .entry(table.clone())
+                            .or_default()
+                            .push(rk.clone());
+                        initial_row_map.insert(rk, (table.clone(), row_vals, false));
+                    }
+                } else {
+                    // Auto-increment SERIAL/IDENTITY insert: reserve one slot per actor/insert node
+                    *auto_insert_counts.entry(table.clone()).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+    let uses_seq = !auto_insert_counts.is_empty();
+    for (tname, count) in &auto_insert_counts {
+        if let Some(ts) = tables_by_name.get(tname) {
+            let start = *seq_init.get(tname).unwrap_or(&1);
+            // Reserve enough sequence IDs for all actors (at least actors.len() + count)
+            let slots = (*count).max(input.actors.len() as i64);
+            for offset in 0..slots {
+                let pk_i = start + offset;
+                let rk = format!("{}:{}", tname, pk_i);
                 if !initial_row_map.contains_key(&rk) {
+                    let mut placeholder = BTreeMap::new();
+                    placeholder.insert(ts.pk_col.clone(), Val::Int(pk_i));
                     row_keys_by_table
-                        .entry(table.clone())
+                        .entry(tname.clone())
                         .or_default()
                         .push(rk.clone());
-                    initial_row_map.insert(rk, (table.clone(), row_vals, false));
+                    initial_row_map.insert(rk, (tname.clone(), placeholder, false));
                 }
             }
         }
@@ -410,7 +449,7 @@ pub fn generate_model(input: &ModelInput, tree: &ProgramTree) -> GeneratedModel 
                     let row_fmt = proj_cols
                         .iter()
                         .map(|c| match col_types.get(c.as_str()).copied().unwrap_or(ColType::Text) {
-                            ColType::Text => format!("(IF r.{} = \"__NULL__\" THEN \"NULL\" ELSE r.{})", c, c),
+                            ColType::Text | ColType::Timestamp => format!("(IF r.{} = \"__NULL__\" THEN \"NULL\" ELSE r.{})", c, c),
                             ColType::Int => format!("ToString(r.{})", c),
                             ColType::Bool => format!("(IF r.{} THEN \"t\" ELSE \"f\")", c),
                         })
@@ -468,7 +507,7 @@ pub fn generate_model(input: &ModelInput, tree: &ProgramTree) -> GeneratedModel 
                         let row_fmt = proj_cols
                             .iter()
                             .map(|c| match col_types.get(c.as_str()).copied().unwrap_or(ColType::Text) {
-                                ColType::Text => format!("(IF r.{} = \"__NULL__\" THEN \"NULL\" ELSE r.{})", c, c),
+                                ColType::Text | ColType::Timestamp => format!("(IF r.{} = \"__NULL__\" THEN \"NULL\" ELSE r.{})", c, c),
                                 ColType::Int => format!("ToString(r.{})", c),
                                 ColType::Bool => format!("(IF r.{} THEN \"t\" ELSE \"f\")", c),
                             })
@@ -503,7 +542,7 @@ pub fn generate_model(input: &ModelInput, tree: &ProgramTree) -> GeneratedModel 
                         let row_fmt = proj_cols
                             .iter()
                             .map(|c| match col_types.get(c.as_str()).copied().unwrap_or(ColType::Text) {
-                                ColType::Text => format!("(IF r.{} = \"__NULL__\" THEN \"NULL\" ELSE r.{})", c, c),
+                                ColType::Text | ColType::Timestamp => format!("(IF r.{} = \"__NULL__\" THEN \"NULL\" ELSE r.{})", c, c),
                                 ColType::Int => format!("ToString(r.{})", c),
                                 ColType::Bool => format!("(IF r.{} THEN \"t\" ELSE \"f\")", c),
                             })
@@ -576,7 +615,7 @@ pub fn generate_model(input: &ModelInput, tree: &ProgramTree) -> GeneratedModel 
                         let row_fmt = proj_cols
                             .iter()
                             .map(|c| match col_types.get(c.as_str()).copied().unwrap_or(ColType::Text) {
-                                ColType::Text => format!("(IF r.{} = \"__NULL__\" THEN \"NULL\" ELSE r.{})", c, c),
+                                ColType::Text | ColType::Timestamp => format!("(IF r.{} = \"__NULL__\" THEN \"NULL\" ELSE r.{})", c, c),
                                 ColType::Int => format!("ToString(r.{})", c),
                                 ColType::Bool => format!("(IF r.{} THEN \"t\" ELSE \"f\")", c),
                             })
@@ -615,6 +654,9 @@ pub fn generate_model(input: &ModelInput, tree: &ProgramTree) -> GeneratedModel 
     if uses_savepoints {
         var_list.push("sp");
     }
+    if uses_seq {
+        var_list.push("seq");
+    }
     out.push_str(&format!("VARIABLES {}\n", var_list.join(", ")));
     out.push_str(&format!("vars == <<{}>>\n\n", var_list.join(", ")));
 
@@ -641,6 +683,13 @@ pub fn generate_model(input: &ModelInput, tree: &ProgramTree) -> GeneratedModel 
     }
     if uses_savepoints {
         out.push_str("  /\\ sp = [p \\in Procs |-> <<>>]\n");
+    }
+    if uses_seq {
+        let seq_entries: Vec<String> = auto_insert_counts
+            .keys()
+            .map(|t| format!("{} |-> {}", t, seq_init.get(t).copied().unwrap_or(1)))
+            .collect();
+        out.push_str(&format!("  /\\ seq = [{}]\n", seq_entries.join(", ")));
     }
     out.push('\n');
 
@@ -730,11 +779,14 @@ pub fn generate_model(input: &ModelInput, tree: &ProgramTree) -> GeneratedModel 
     } else {
         ""
     };
-    let sp_unch = if uses_savepoints {
+    let sp_only_unch = if uses_savepoints {
         " /\\ UNCHANGED sp"
     } else {
         ""
     };
+    let seq_unch = if uses_seq { " /\\ UNCHANGED seq" } else { "" };
+    let sp_unch_owned = format!("{}{}", sp_only_unch, seq_unch);
+    let sp_unch = sp_unch_owned.as_str();
 
     out.push_str(&format!(
         "DbSame == UNCHANGED <<db, clock, xlock, slock, illegal>>\n\
@@ -780,7 +832,7 @@ pub fn generate_model(input: &ModelInput, tree: &ProgramTree) -> GeneratedModel 
             }
             SqlOp::Begin { iso } => {
                 b.push_str(&format!(
-                    "Go(p, \"ok\", [NoTx EXCEPT !.in = TRUE, !.iso = {}]) /\\ DbSame /\\ UNCHANGED effects{}{})",
+                    "Go(p, \"ok\", [NoTx EXCEPT !.in = TRUE, !.iso = {}]) /\\ DbSame /\\ UNCHANGED effects{}{}{})",
                     tla_str(iso.tla_str()),
                     if uses_ser {
                         " /\\ readRows' = [readRows EXCEPT ![p] = {}] /\\ readPreds' = [readPreds EXCEPT ![p] = {}] /\\ wroteRows' = [wroteRows EXCEPT ![p] = {}] /\\ UNCHANGED rwEdges"
@@ -791,7 +843,8 @@ pub fn generate_model(input: &ModelInput, tree: &ProgramTree) -> GeneratedModel 
                         " /\\ sp' = [sp EXCEPT ![p] = <<>>]"
                     } else {
                         ""
-                    }
+                    },
+                    seq_unch
                 ));
             }
             SqlOp::SetIso { iso } => {
@@ -804,9 +857,12 @@ pub fn generate_model(input: &ModelInput, tree: &ProgramTree) -> GeneratedModel 
             }
             SqlOp::Commit => {
                 let ser_commit = if uses_ser {
-                    "IF tx[p].iso = \"ser\" /\\ SsiCommitConflict(p, rwEdges) THEN Go(p, \"err:40001\", [NoTx EXCEPT !.iso = \"ser\"]) /\\ ReleaseLocks(p) /\\ UNCHANGED <<effects, readRows, readPreds, wroteRows, rwEdges>> ELSE "
+                    format!(
+                        "IF tx[p].iso = \"ser\" /\\ SsiCommitConflict(p, rwEdges) THEN Go(p, \"err:40001\", [NoTx EXCEPT !.iso = \"ser\"]) /\\ ReleaseLocks(p) /\\ UNCHANGED <<effects, readRows, readPreds, wroteRows, rwEdges>>{} ELSE ",
+                        seq_unch
+                    )
                 } else {
-                    ""
+                    String::new()
                 };
                 let committed_tx = if uses_ser {
                     "[NoTx EXCEPT !.iso = tx[p].iso, !.snapClock = tx[p].snapClock, !.committed = TRUE, !.commitClock = IF tx[p].dirty /= {} THEN clock + 1 ELSE clock]"
@@ -814,9 +870,9 @@ pub fn generate_model(input: &ModelInput, tree: &ProgramTree) -> GeneratedModel 
                     "NoTx"
                 };
                 let sp_reset = if uses_savepoints {
-                    " /\\ sp' = [sp EXCEPT ![p] = <<>>]"
+                    format!(" /\\ sp' = [sp EXCEPT ![p] = <<>>]{}", seq_unch)
                 } else {
-                    ""
+                    seq_unch.to_string()
                 };
                 b.push_str(&format!(
                     "(IF tx[p].aborted THEN Go(p, \"rolledback\", NoTx) /\\ ReleaseLocks(p) /\\ UNCHANGED effects{}{} ELSE {}Go(p, \"ok\", {}) /\\ CommitDb(p, tx[p]) /\\ UNCHANGED effects{}{}))",
@@ -830,9 +886,9 @@ pub fn generate_model(input: &ModelInput, tree: &ProgramTree) -> GeneratedModel 
             }
             SqlOp::Rollback => {
                 let sp_reset = if uses_savepoints {
-                    " /\\ sp' = [sp EXCEPT ![p] = <<>>]"
+                    format!(" /\\ sp' = [sp EXCEPT ![p] = <<>>]{}", seq_unch)
                 } else {
-                    ""
+                    seq_unch.to_string()
                 };
                 b.push_str(&format!(
                     "Go(p, \"rolledback\", NoTx) /\\ ReleaseLocks(p) /\\ UNCHANGED effects{}{})",
@@ -842,42 +898,45 @@ pub fn generate_model(input: &ModelInput, tree: &ProgramTree) -> GeneratedModel 
             SqlOp::Savepoint { name } => {
                 if uses_savepoints {
                     b.push_str(&format!(
-                        "Go(p, \"ok\", tx[p]) /\\ DbSame /\\ UNCHANGED effects{} /\\ sp' = [sp EXCEPT ![p] = Append(@, [name |-> {}, dirty |-> tx[p].dirty, buf |-> tx[p].buf, xl |-> {{rk \\in RowKeys : xlock[rk] = p}}, sl |-> {{rk \\in RowKeys : p \\in slock[rk]}}])])",
+                        "Go(p, \"ok\", tx[p]) /\\ DbSame /\\ UNCHANGED effects{} /\\ sp' = [sp EXCEPT ![p] = Append(@, [name |-> {}, dirty |-> tx[p].dirty, buf |-> tx[p].buf, xl |-> {{rk \\in RowKeys : xlock[rk] = p}}, sl |-> {{rk \\in RowKeys : p \\in slock[rk]}}])]{})",
                         ser_unch,
-                        tla_str(name)
+                        tla_str(name),
+                        seq_unch
                     ));
                 } else {
                     b.push_str(&format!(
-                        "Go(p, \"ok\", tx[p]) /\\ DbSame /\\ UNCHANGED effects{})",
-                        ser_unch
+                        "Go(p, \"ok\", tx[p]) /\\ DbSame /\\ UNCHANGED effects{}{})",
+                        ser_unch, seq_unch
                     ));
                 }
             }
             SqlOp::RollbackTo { name } => {
                 if uses_savepoints {
                     b.push_str(&format!(
-                        "LET idx == CHOOSE i \\in 1..Len(sp[p]) : sp[p][i].name = {} snap_sp == sp[p][idx] IN Go(p, \"rolledback\", [tx[p] EXCEPT !.dirty = snap_sp.dirty, !.buf = snap_sp.buf, !.aborted = FALSE]) /\\ xlock' = [rk \\in RowKeys |-> IF xlock[rk] = p /\\ rk \\notin snap_sp.xl THEN \"none\" ELSE xlock[rk]] /\\ slock' = [rk \\in RowKeys |-> IF p \\in slock[rk] /\\ rk \\notin snap_sp.sl THEN slock[rk] \\ {{p}} ELSE slock[rk]] /\\ UNCHANGED <<db, clock, illegal, effects>>{} /\\ sp' = [sp EXCEPT ![p] = SubSeq(@, 1, idx)])",
+                        "LET idx == CHOOSE i \\in 1..Len(sp[p]) : sp[p][i].name = {} snap_sp == sp[p][idx] IN Go(p, \"rolledback\", [tx[p] EXCEPT !.dirty = snap_sp.dirty, !.buf = snap_sp.buf, !.aborted = FALSE]) /\\ xlock' = [rk \\in RowKeys |-> IF xlock[rk] = p /\\ rk \\notin snap_sp.xl THEN \"none\" ELSE xlock[rk]] /\\ slock' = [rk \\in RowKeys |-> IF p \\in slock[rk] /\\ rk \\notin snap_sp.sl THEN slock[rk] \\ {{p}} ELSE slock[rk]] /\\ UNCHANGED <<db, clock, illegal, effects>>{} /\\ sp' = [sp EXCEPT ![p] = SubSeq(@, 1, idx)]{})",
                         tla_str(name),
-                        ser_unch
+                        ser_unch,
+                        seq_unch
                     ));
                 } else {
                     b.push_str(&format!(
-                        "Go(p, \"rolledback\", tx[p]) /\\ DbSame /\\ UNCHANGED effects{})",
-                        ser_unch
+                        "Go(p, \"rolledback\", tx[p]) /\\ DbSame /\\ UNCHANGED effects{}{})",
+                        ser_unch, seq_unch
                     ));
                 }
             }
             SqlOp::ReleaseSavepoint { name } => {
                 if uses_savepoints {
                     b.push_str(&format!(
-                        "LET idx == CHOOSE i \\in 1..Len(sp[p]) : sp[p][i].name = {} IN Go(p, \"ok\", tx[p]) /\\ DbSame /\\ UNCHANGED effects{} /\\ sp' = [sp EXCEPT ![p] = SubSeq(@, 1, idx - 1)])",
+                        "LET idx == CHOOSE i \\in 1..Len(sp[p]) : sp[p][i].name = {} IN Go(p, \"ok\", tx[p]) /\\ DbSame /\\ UNCHANGED effects{} /\\ sp' = [sp EXCEPT ![p] = SubSeq(@, 1, idx - 1)]{})",
                         tla_str(name),
-                        ser_unch
+                        ser_unch,
+                        seq_unch
                     ));
                 } else {
                     b.push_str(&format!(
-                        "Go(p, \"ok\", tx[p]) /\\ DbSame /\\ UNCHANGED effects{})",
-                        ser_unch
+                        "Go(p, \"ok\", tx[p]) /\\ DbSame /\\ UNCHANGED effects{}{})",
+                        ser_unch, seq_unch
                     ));
                 }
             }
@@ -1092,6 +1151,37 @@ pub fn generate_model(input: &ModelInput, tree: &ProgramTree) -> GeneratedModel 
                             }
                         }
                     }
+                    let has_explicit_pk = row_vals.contains_key(&ts.pk_col);
+                    if !has_explicit_pk {
+                        let t_str = tla_str(table);
+                        let ins_obs = if !returning.is_empty() {
+                            format!("FmtInsRet_{}(insRow)", n.id)
+                        } else {
+                            "\"n1\"".to_string()
+                        };
+                        let ser_post = if uses_ser {
+                            " /\\ wroteRows' = [wroteRows EXCEPT ![p] = @ \\cup {rk}] /\\ rwEdges' = rwEdges \\cup RwOnWrite(p, t, {rk}, newBuf) /\\ UNCHANGED <<readRows, readPreds>>"
+                        } else {
+                            ""
+                        };
+                        let ser_ins_check = if uses_ser {
+                            "LET newEdges == rwEdges \\cup RwOnWrite(p, t, {rk}, newBuf) IN IF t.iso = \"ser\" /\\ SsiWriteConflict(p, newEdges) THEN Go(p, \"err:40001\", AbortTx(t)) /\\ DbSame /\\ UNCHANGED <<effects, readRows, readPreds, wroteRows, rwEdges>> ELSE "
+                        } else {
+                            ""
+                        };
+                        let seq_step = format!(" /\\ seq' = [seq EXCEPT !.{} = pk + 1]", table);
+                        b.push_str(&format!(
+                            "LET t == T0(p) IN IF t.aborted THEN Go(p, \"err:25P02\", t) /\\ DbSame /\\ UNCHANGED effects{}{} ELSE \
+                             LET pk == seq.{} rk == {} \\o \":\" \\o ToString(pk) insRow == [InsRow_{} EXCEPT !.{} = pk] IN \
+                             rk \\in RowKeys /\\ FreeX(p, rk) /\\ \
+                             LET newBuf == [t.buf EXCEPT ![rk] = insRow] t2 == [t EXCEPT !.dirty = t.dirty \\cup {{rk}}, !.buf = newBuf] IN \
+                             {}IF t.in THEN Go(p, {}, t2) /\\ xlock' = [xlock EXCEPT ![rk] = p] /\\ UNCHANGED <<db, clock, slock, illegal, effects>>{}{}{} \
+                             ELSE Go(p, {}, NoTx) /\\ CommitDb(p, t2) /\\ UNCHANGED effects{}{}{})",
+                            ser_unch, sp_unch, table, t_str, n.id, ts.pk_col, ser_ins_check, ins_obs, ser_post, sp_only_unch, seq_step, ins_obs, ser_post, sp_only_unch, seq_step
+                        ));
+                        branches.push(b);
+                        continue;
+                    }
                     let pk = row_vals
                         .get(&ts.pk_col)
                         .map(pk_str)
@@ -1191,9 +1281,9 @@ pub fn generate_model(input: &ModelInput, tree: &ProgramTree) -> GeneratedModel 
     // Optional Crash(p) action: any process can crash/disconnect before finishing, rolling back its uncommitted tx!
     if input.allow_crash {
         let sp_reset = if uses_savepoints {
-            " /\\ sp' = [sp EXCEPT ![p] = <<>>]"
+            format!(" /\\ sp' = [sp EXCEPT ![p] = <<>>]{}", seq_unch)
         } else {
-            ""
+            seq_unch.to_string()
         };
         out.push_str(&format!(
             "Crash(p) ==\n\
