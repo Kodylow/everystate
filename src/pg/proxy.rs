@@ -260,7 +260,20 @@ impl Scheduler {
                 let seen: Vec<String> = g
                     .conns
                     .values()
-                    .map(|c| format!("{}(parked={},done={})", c.actor, c.parked.is_some(), c.done))
+                    .map(|c| {
+                        let psql = c
+                            .parked
+                            .as_ref()
+                            .map(|p| p.sql.as_str())
+                            .unwrap_or("");
+                        format!(
+                            "{}(parked={},done={},sql={:?})",
+                            c.actor,
+                            c.parked.is_some(),
+                            c.done,
+                            psql
+                        )
+                    })
                     .collect();
                 return Err(format!(
                     "timeout waiting for actors {:?}; seen: {:?}",
@@ -773,6 +786,13 @@ fn handle_conn(mut client: TcpStream, upstream_addr: &str, sched: Arc<Scheduler>
     let mut portals: HashMap<String, (String, Vec<Option<String>>)> = HashMap::new();
     let mut buffered_ext: Vec<(u8, Vec<u8>)> = Vec::new();
     let mut pending_ext_exec: Option<(String, Vec<Option<String>>)> = None;
+    // Defer gating of initial BEGIN before any real SQL so lazy ORM dialect probes
+    // (e.g. SQLAlchemy first_connect: BEGIN -> select pg_catalog.version() -> ROLLBACK)
+    // finish without deadlocking their internal Python/ORM mutex or polluting ProgramTree.
+    let mut saw_real_ever = false;
+    let mut saw_real_in_tx = false;
+    let mut saw_benign_in_tx = false;
+    let mut pending_begin: Option<(String, Vec<SqlOp>, Obs)> = None;
 
     loop {
         let (tag, body) = match read_fe_msg(&mut client) {
@@ -792,6 +812,11 @@ fn handle_conn(mut client: TcpStream, upstream_addr: &str, sched: Arc<Scheduler>
                 let (sql, _) = parse_cstr(&body);
                 let ops = parse_sql(sql, &[]);
                 let all_benign = !ops.is_empty() && ops.iter().all(|o| matches!(o, SqlOp::Benign { .. }));
+                let is_only_begin = ops.len() == 1 && matches!(ops[0], SqlOp::Begin { .. });
+                let is_only_rollback = ops.len() == 1 && matches!(ops[0], SqlOp::Rollback);
+                let is_tx_end = ops
+                    .iter()
+                    .any(|o| matches!(o, SqlOp::Commit | SqlOp::Rollback));
                 let is_select = ops.iter().any(|o| match o {
                     SqlOp::Select { .. } => true,
                     SqlOp::Update { returning, .. }
@@ -799,7 +824,61 @@ fn handle_conn(mut client: TcpStream, upstream_addr: &str, sched: Arc<Scheduler>
                     | SqlOp::Delete { returning, .. } => !returning.is_empty(),
                     _ => false,
                 });
-                if !all_benign && !ops.is_empty() {
+                if !saw_real_ever && is_only_begin {
+                    write_msg(&mut upstream, b'Q', &body)?;
+                    upstream.flush()?;
+                    let obs = relay_until_ready(&mut upstream, &mut client, false)?;
+                    pending_begin = Some((sql.to_string(), ops, obs));
+                    saw_benign_in_tx = false;
+                    saw_real_in_tx = false;
+                    continue;
+                }
+                if all_benign {
+                    saw_benign_in_tx = true;
+                    write_msg(&mut upstream, b'Q', &body)?;
+                    upstream.flush()?;
+                    let _ = relay_until_ready(&mut upstream, &mut client, is_select)?;
+                    continue;
+                }
+                if saw_benign_in_tx && !saw_real_in_tx && is_only_rollback {
+                    write_msg(&mut upstream, b'Q', &body)?;
+                    upstream.flush()?;
+                    let _ = relay_until_ready(&mut upstream, &mut client, false)?;
+                    pending_begin = None;
+                    saw_benign_in_tx = false;
+                    continue;
+                }
+                if !ops.is_empty() {
+                    saw_real_ever = true;
+                    saw_real_in_tx = !is_tx_end;
+                    if let Some((b_sql, b_ops, b_obs)) = pending_begin.take() {
+                        if sched.park(conn_id, b_sql.clone(), vec![], b_ops.clone()) == GateDecision::Crash {
+                            let _ = upstream.shutdown(Shutdown::Both);
+                            let _ = client.shutdown(Shutdown::Both);
+                            sched.record_step(
+                                conn_id,
+                                StepRecord {
+                                    actor: actor.clone(),
+                                    sql: b_sql,
+                                    params: vec![],
+                                    ops: b_ops,
+                                    obs: Obs::Crashed,
+                                },
+                            );
+                            sched.mark_done(conn_id);
+                            return Ok(());
+                        }
+                        sched.record_step(
+                            conn_id,
+                            StepRecord {
+                                actor: actor.clone(),
+                                sql: b_sql,
+                                params: vec![],
+                                ops: b_ops,
+                                obs: b_obs,
+                            },
+                        );
+                    }
                     if sched.park(conn_id, sql.to_string(), vec![], ops.clone()) == GateDecision::Crash {
                         let _ = upstream.shutdown(Shutdown::Both);
                         let _ = client.shutdown(Shutdown::Both);
@@ -820,7 +899,11 @@ fn handle_conn(mut client: TcpStream, upstream_addr: &str, sched: Arc<Scheduler>
                 write_msg(&mut upstream, b'Q', &body)?;
                 upstream.flush()?;
                 let obs = relay_until_ready(&mut upstream, &mut client, is_select)?;
-                if !all_benign && !ops.is_empty() {
+                if !ops.is_empty() {
+                    if is_tx_end {
+                        saw_real_in_tx = false;
+                        saw_benign_in_tx = false;
+                    }
                     sched.record_step(
                         conn_id,
                         StepRecord {
@@ -876,6 +959,41 @@ fn handle_conn(mut client: TcpStream, upstream_addr: &str, sched: Arc<Scheduler>
                     None => (String::new(), vec![], vec![], true, false),
                 };
                 if !all_benign && !ops.is_empty() {
+                    let is_tx_end = ops
+                        .iter()
+                        .any(|o| matches!(o, SqlOp::Commit | SqlOp::Rollback));
+                    saw_real_ever = true;
+                    saw_real_in_tx = !is_tx_end;
+                    if let Some((b_sql, b_ops, b_obs)) = pending_begin.take() {
+                        if sched.park(conn_id, b_sql.clone(), vec![], b_ops.clone())
+                            == GateDecision::Crash
+                        {
+                            let _ = upstream.shutdown(Shutdown::Both);
+                            let _ = client.shutdown(Shutdown::Both);
+                            sched.record_step(
+                                conn_id,
+                                StepRecord {
+                                    actor: actor.clone(),
+                                    sql: b_sql,
+                                    params: vec![],
+                                    ops: b_ops,
+                                    obs: Obs::Crashed,
+                                },
+                            );
+                            sched.mark_done(conn_id);
+                            return Ok(());
+                        }
+                        sched.record_step(
+                            conn_id,
+                            StepRecord {
+                                actor: actor.clone(),
+                                sql: b_sql,
+                                params: vec![],
+                                ops: b_ops,
+                                obs: b_obs,
+                            },
+                        );
+                    }
                     if sched.park(conn_id, sql.clone(), params.clone(), ops.clone())
                         == GateDecision::Crash
                     {

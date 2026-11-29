@@ -481,10 +481,16 @@ pub fn parse_sql(sql: &str, params: &[Option<String>]) -> Vec<SqlOp> {
             sql: trimmed.to_string(),
         }];
     }
-    // Handle PostgreSQL `ABORT` (synonym for `ROLLBACK`) which sqlparser may not parse identically
+    // Handle PostgreSQL `ABORT` (synonym for `ROLLBACK`) and multi-word `SHOW ...`
+    // (e.g. `SHOW transaction isolation level`, which sqlparser 0.53 rejects)
     let upper = trimmed.trim_end_matches(';').trim().to_uppercase();
     if upper == "ABORT" || upper == "ABORT TRANSACTION" || upper == "ABORT WORK" {
         return vec![SqlOp::Rollback];
+    }
+    if upper.starts_with("SHOW ") && !upper.contains(';') {
+        return vec![SqlOp::Benign {
+            sql: trimmed.to_string(),
+        }];
     }
     // Handle `SET TRANSACTION ISOLATION LEVEL ...` cleanly
     let dialect = PostgreSqlDialect {};
@@ -953,25 +959,44 @@ fn classify_query(q: Query, raw_sql: &str, params: &[Option<String>]) -> SqlOp {
             sql: raw_sql.to_string(),
         };
     }
-    if sel.from.is_empty() {
-        return SqlOp::Benign {
-            sql: raw_sql.to_string(),
-        };
-    }
     if sel.from.len() != 1 {
         return SqlOp::Unmodelled {
             sql: raw_sql.to_string(),
             reason: "SELECT with multiple FROM tables is not modelled".into(),
         };
     }
-    let (tname, left_alias) = match &sel.from[0].relation {
-        TableFactor::Table { name, alias, .. } => (
-            table_name(name),
-            alias
-                .as_ref()
-                .map(|a| a.name.value.to_lowercase())
-                .unwrap_or_else(|| table_name(name)),
-        ),
+    let (tname, left_alias, is_sys_catalog) = match &sel.from[0].relation {
+        TableFactor::Table { name, alias, .. } => {
+            let schema_prefix = if name.0.len() >= 2 {
+                name.0[0].value.to_lowercase()
+            } else {
+                String::new()
+            };
+            let tn = table_name(name);
+            let sys = schema_prefix == "pg_catalog"
+                || schema_prefix == "information_schema"
+                || matches!(
+                    tn.as_str(),
+                    "pg_type"
+                        | "pg_namespace"
+                        | "pg_class"
+                        | "pg_attribute"
+                        | "pg_settings"
+                        | "pg_enum"
+                        | "pg_range"
+                        | "pg_proc"
+                        | "pg_database"
+                )
+                || tn.starts_with("pg_stat_");
+            (
+                tn.clone(),
+                alias
+                    .as_ref()
+                    .map(|a| a.name.value.to_lowercase())
+                    .unwrap_or(tn),
+                sys,
+            )
+        }
         _ => {
             return SqlOp::Unmodelled {
                 sql: raw_sql.to_string(),
@@ -979,6 +1004,11 @@ fn classify_query(q: Query, raw_sql: &str, params: &[Option<String>]) -> SqlOp {
             };
         }
     };
+    if is_sys_catalog {
+        return SqlOp::Benign {
+            sql: raw_sql.to_string(),
+        };
+    }
     // Optional single LEFT JOIN t2 ON t2.right_col = t1.left_col (with GROUP BY + COUNT(t2.*))
     let mut left_join: Option<(String, String, String, String)> = None; // (right_table, right_alias, left_col, right_col)
     if sel.from[0].joins.len() == 1 {

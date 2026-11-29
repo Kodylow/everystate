@@ -274,9 +274,72 @@ pub fn compute_committed_actors(
     out
 }
 
+pub fn compute_actor_writes(
+    steps: &HashMap<String, Vec<StepRecord>>,
+) -> BTreeMap<String, usize> {
+    let mut out = BTreeMap::new();
+    for (actor, st) in steps {
+        let mut comm_w = 0usize;
+        let mut in_tx = false;
+        let mut tx_w = 0usize;
+        for r in st {
+            for (idx, op) in r.ops.iter().enumerate() {
+                let is_last = idx + 1 == r.ops.len();
+                match op {
+                    SqlOp::Begin { .. } => {
+                        in_tx = true;
+                        tx_w = 0;
+                    }
+                    SqlOp::Commit => {
+                        if !is_last || r.obs == crate::pg::proxy::Obs::Ok {
+                            comm_w += tx_w;
+                        }
+                        in_tx = false;
+                        tx_w = 0;
+                    }
+                    SqlOp::Rollback => {
+                        in_tx = false;
+                        tx_w = 0;
+                    }
+                    SqlOp::Update { .. }
+                    | SqlOp::Insert { .. }
+                    | SqlOp::Delete { .. }
+                    | SqlOp::CteUpdateInsert { .. } => {
+                        let is_err = is_last
+                            && matches!(
+                                &r.obs,
+                                crate::pg::proxy::Obs::Err(_) | crate::pg::proxy::Obs::Crashed
+                            );
+                        let is_noop = is_last
+                            && (matches!(
+                                &r.obs,
+                                crate::pg::proxy::Obs::Count(0)
+                                    | crate::pg::proxy::Obs::Err(_)
+                                    | crate::pg::proxy::Obs::Crashed
+                            ) || matches!(&r.obs, crate::pg::proxy::Obs::Rows(rows) if rows.is_empty()));
+                        if in_tx {
+                            if is_err {
+                                tx_w = 0;
+                            } else if !is_noop {
+                                tx_w += 1;
+                            }
+                        } else if !is_noop {
+                            comm_w += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        out.insert(actor.clone(), comm_w);
+    }
+    out
+}
+
 pub fn serial_baselines_match(
     actual: &BTreeMap<String, Vec<BTreeMap<String, Val>>>,
     actual_committed: &BTreeMap<String, bool>,
+    actual_writes: &BTreeMap<String, usize>,
     baselines: &[SerialBaseline],
     tables: &[TableSchema],
     seq_tables: &std::collections::HashSet<String>,
@@ -286,6 +349,9 @@ pub fn serial_baselines_match(
         .any(|b| b.committed.values().any(|&v| v));
     baselines.iter().any(|base| {
         if any_committed_tracking && !base.committed.is_empty() && actual_committed != &base.committed {
+            return false;
+        }
+        if !base.writes.is_empty() && actual_writes != &base.writes {
             return false;
         }
         tables.iter().all(|ts| {
@@ -575,9 +641,11 @@ pub fn run_oracle(
         }
         if auto_ser {
             let committed = compute_committed_actors(&out.steps_by_actor);
+            let writes = compute_actor_writes(&out.steps_by_actor);
             serial_baselines.push(SerialBaseline {
                 db: out.final_db,
                 committed,
+                writes,
             });
         }
     }
@@ -775,6 +843,7 @@ pub fn run_oracle(
             && !serial_baselines_match(
                 &real.final_db,
                 &compute_committed_actors(&real.steps_by_actor),
+                &compute_actor_writes(&real.steps_by_actor),
                 &serial_baselines,
                 &tables,
                 &seq_tables,

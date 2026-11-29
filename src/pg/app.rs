@@ -8,8 +8,8 @@
 
 use crate::pg::model::{InvariantSpec, SerialBaseline};
 use crate::pg::oracle::{
-    compute_committed_actors, detect_seq_tables, drive_run, introspect_tables, run_oracle,
-    serial_baselines_match, OracleReport, VerdictKind, Workload,
+    compute_actor_writes, compute_committed_actors, detect_seq_tables, drive_run,
+    introspect_tables, run_oracle, serial_baselines_match, OracleReport, VerdictKind, Workload,
 };
 use crate::pg::proxy::{ProxyServer, StepRecord};
 use serde::{Deserialize, Serialize};
@@ -318,6 +318,7 @@ pub fn run_saved_repro(
         if !serial_baselines_match(
             &out.final_db,
             &compute_committed_actors(&out.steps_by_actor),
+            &compute_actor_writes(&out.steps_by_actor),
             &saved.serial_baselines,
             &tables,
             &seq_tables,
