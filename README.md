@@ -355,13 +355,7 @@ In addition to general-purpose TLA+ model checking (`everystate <Spec.tla>`) and
 - **Standalone proxy**: `everystate pg-proxy --listen 127.0.0.1:15432 --upstream 127.0.0.1:5432` inspects/forwards wire traffic directly.
 - **Built-in Hermitage + PG18 suite**: `everystate race --hermitage` runs 25 isolation, locking, and savepoint checks against local PostgreSQL.
 
-Prebuilt Linux `x86_64` binary (fast install without Rust):
-
-```sh
-curl -fsSL https://github.com/Kodylow/everystate/releases/latest/download/everystate-linux-x86_64.tar.gz | tar -xz -C /usr/local/bin
-```
-
-Or build from source:
+Install from this repository:
 
 ```sh
 cargo install --git https://github.com/Kodylow/everystate
