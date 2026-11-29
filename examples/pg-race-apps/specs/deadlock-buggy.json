@@ -1,0 +1,15 @@
+{
+  "name": "deadlock-transfer-buggy",
+  "app_cmd": ["env", "TRANSFER_MODE=buggy", "python3", "/root/everystate/examples/pg-race-apps/deadlock-transfer/app.py"],
+  "app_port": 18085,
+  "setup_sql": "DROP TABLE IF EXISTS accounts CASCADE; CREATE TABLE accounts (id int primary key, balance int not null); INSERT INTO accounts VALUES (1, 100), (2, 100);",
+  "tables": ["accounts"],
+  "invariants": [
+    { "SumConservation": { "name": "Total200", "table": "accounts", "col": "balance", "expected_sum": 200 } }
+  ],
+  "detect_deadlocks": true,
+  "requests": [
+    { "actor": "tx_1_to_2", "method": "POST", "path": "/transfer", "body": "{\"from_id\":1,\"to_id\":2,\"amount\":10}" },
+    { "actor": "tx_2_to_1", "method": "POST", "path": "/transfer", "body": "{\"from_id\":2,\"to_id\":1,\"amount\":10}" }
+  ]
+}

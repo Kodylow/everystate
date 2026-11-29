@@ -1,0 +1,15 @@
+{
+  "name": "job-queue-node-fixed",
+  "app_cmd": ["env", "QUEUE_MODE=fixed", "node", "/root/everystate/examples/pg-race-apps/job-queue-node/server.mjs"],
+  "app_port": 18086,
+  "setup_sql": "DROP TABLE IF EXISTS jobs CASCADE; CREATE TABLE jobs (id int primary key, status text not null, claims int not null); INSERT INTO jobs VALUES (1, 'queued', 0), (2, 'queued', 0);",
+  "tables": ["jobs"],
+  "invariants": [
+    { "Custom": { "name": "ClaimAtMostOnce", "expr": "\\A rk \\in TableSet_jobs : db[rk].exists => db[rk].claims <= 1" } }
+  ],
+  "requests": [
+    { "actor": "worker1", "method": "POST", "path": "/claim" },
+    { "actor": "worker2", "method": "POST", "path": "/claim" }
+  ],
+  "real_check_sql": "SELECT 'double claimed job ' || id || ': claims=' || claims FROM jobs WHERE claims > 1"
+}

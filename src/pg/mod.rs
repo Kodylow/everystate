@@ -60,6 +60,7 @@ pub fn run_race_cli(args: &[String]) -> i32 {
     let mut spec_path: Option<String> = None;
     let mut repro_path: Option<String> = None;
     let mut save_repro: Option<String> = None;
+    let mut report_path: Option<String> = None;
     let mut json_out = false;
 
     let mut i = 0;
@@ -83,6 +84,10 @@ pub fn run_race_cli(args: &[String]) -> i32 {
             }
             "--save-repro" if i + 1 < args.len() => {
                 save_repro = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--report" if i + 1 < args.len() => {
+                report_path = Some(args[i + 1].clone());
                 i += 2;
             }
             "--dsn" if i + 1 < args.len() => {
@@ -151,7 +156,13 @@ pub fn run_race_cli(args: &[String]) -> i32 {
     }
 
     if let Some(sp) = spec_path {
-        match app::run_app_spec(&sp, &dsn, &upstream, save_repro.as_deref()) {
+        match app::run_app_spec(
+            &sp,
+            &dsn,
+            &upstream,
+            save_repro.as_deref(),
+            report_path.as_deref(),
+        ) {
             Ok(rep) => {
                 if json_out {
                     println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());

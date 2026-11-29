@@ -1,0 +1,15 @@
+{
+  "name": "ddia-write-skew-fixed",
+  "app_cmd": ["env", "DDIA_MODE=fixed", "python3", "/root/everystate/examples/pg-race-apps/ddia-write-skew/app.py"],
+  "app_port": 18084,
+  "setup_sql": "DROP TABLE IF EXISTS accounts CASCADE; CREATE TABLE accounts (id int primary key, owner_id int not null, balance int not null); INSERT INTO accounts VALUES (1, 1, 100), (2, 1, 100);",
+  "tables": ["accounts"],
+  "invariants": [
+    { "SumMin": { "name": "CombinedMin100", "table": "accounts", "col": "balance", "min_sum": 100 } }
+  ],
+  "requests": [
+    { "actor": "checking", "method": "POST", "path": "/withdraw", "body": "{\"account_id\":1,\"amount\":80}" },
+    { "actor": "savings", "method": "POST", "path": "/withdraw", "body": "{\"account_id\":2,\"amount\":80}" }
+  ],
+  "real_check_sql": "SELECT 'write skew: combined balance=' || SUM(balance) FROM accounts HAVING SUM(balance) < 100"
+}

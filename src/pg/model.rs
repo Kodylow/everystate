@@ -52,6 +52,13 @@ pub enum InvariantSpec {
         col: String,
         expected_sum: i64,
     },
+    /// Sum of `col` across all existing rows in `table` is at least `min_sum`.
+    SumMin {
+        name: String,
+        table: String,
+        col: String,
+        min_sum: i64,
+    },
     /// Each named external side effect occurs at most once.
     EffectsAtMostOnce {
         name: String,
@@ -71,6 +78,7 @@ pub struct ModelInput {
     pub tables: Vec<TableSchema>,
     pub invariants: Vec<InvariantSpec>,
     pub allow_crash: bool,
+    pub detect_deadlocks: bool,
 }
 
 pub struct GeneratedModel {
@@ -359,6 +367,7 @@ pub fn generate_model(input: &ModelInput, tree: &ProgramTree) -> GeneratedModel 
                 cols,
                 pred,
                 agg,
+                limit,
                 ..
             } => {
                 let ts = match tables_by_name.get(table) {
@@ -390,8 +399,8 @@ pub fn generate_model(input: &ModelInput, tree: &ProgramTree) -> GeneratedModel 
                                 n.id, n.id, n.id, c, n.id
                             ));
                             out.push_str(&format!(
-                                "FmtSel_{}(view, skip) == \"rows:\" \\o ToString(SelSum_{}(TableSeq_{}, view, skip))\n",
-                                n.id, n.id, table
+                                "FmtSel_{}(view, skip) == IF {{rk \\in TableSet_{} : rk \\notin skip /\\ Pred_{}(view[rk])}} = {{}} THEN \"rows:NULL\" ELSE \"rows:\" \\o ToString(SelSum_{}(TableSeq_{}, view, skip))\n",
+                                n.id, table, n.id, n.id, table
                             ));
                         }
                     }
@@ -408,16 +417,31 @@ pub fn generate_model(input: &ModelInput, tree: &ProgramTree) -> GeneratedModel 
                         .collect::<Vec<_>>()
                         .join(" \\o \",\" \\o ");
                     out.push_str(&format!(
-                        "RECURSIVE SelFmt_{}(_, _, _)\nSelFmt_{}(seq, view, skip) == IF Len(seq) = 0 THEN <<>> ELSE LET rk == seq[1] r == view[rk] rest == SelFmt_{}(SubSeq(seq, 2, Len(seq)), view, skip) IN IF rk \\notin skip /\\ Pred_{}(r) THEN <<{}>> \\o rest ELSE rest\n",
-                        n.id, n.id, n.id, n.id, row_fmt
+                        "RECURSIVE SelKeys_{}(_, _, _)\nSelKeys_{}(seq, view, skip) == IF Len(seq) = 0 THEN <<>> ELSE LET rk == seq[1] rest == SelKeys_{}(SubSeq(seq, 2, Len(seq)), view, skip) IN IF rk \\notin skip /\\ Pred_{}(view[rk]) THEN <<rk>> \\o rest ELSE rest\n",
+                        n.id, n.id, n.id, n.id
+                    ));
+                    if let Some(lim) = limit {
+                        out.push_str(&format!(
+                            "SelMatchKeys_{}(view, skip) == LET ks == SelKeys_{}(TableSeq_{}, view, skip) IN SubSeq(ks, 1, IF Len(ks) < {} THEN Len(ks) ELSE {})\n",
+                            n.id, n.id, table, lim, lim
+                        ));
+                    } else {
+                        out.push_str(&format!(
+                            "SelMatchKeys_{}(view, skip) == SelKeys_{}(TableSeq_{}, view, skip)\n",
+                            n.id, n.id, table
+                        ));
+                    }
+                    out.push_str(&format!(
+                        "RECURSIVE FmtKeys_{}(_, _)\nFmtKeys_{}(ks, view) == IF Len(ks) = 0 THEN <<>> ELSE LET r == view[ks[1]] IN <<{}>> \\o FmtKeys_{}(SubSeq(ks, 2, Len(ks)), view)\n",
+                        n.id, n.id, row_fmt, n.id
                     ));
                     out.push_str(&format!(
-                        "FmtSel_{}(view, skip) == LET rs == SelFmt_{}(TableSeq_{}, view, skip) IN IF Len(rs) = 0 THEN \"rows:0\" ELSE \"rows:\" \\o JoinSeq(rs, \";\")\n",
-                        n.id, n.id, table
+                        "FmtSel_{}(view, skip) == LET rs == FmtKeys_{}(SelMatchKeys_{}(view, skip), view) IN IF Len(rs) = 0 THEN \"rows:0\" ELSE \"rows:\" \\o JoinSeq(rs, \";\")\n",
+                        n.id, n.id, n.id
                     ));
                 }
             }
-            SqlOp::Update { sets, pred, .. } => {
+            SqlOp::Update { table, sets, pred, returning } => {
                 out.push_str(&format!(
                     "Pred_{}(r) == r.exists /\\ ({})\n",
                     n.id,
@@ -432,19 +456,76 @@ pub fn generate_model(input: &ModelInput, tree: &ProgramTree) -> GeneratedModel 
                     n.id,
                     excepts.join(", ")
                 ));
+                if !returning.is_empty() {
+                    if let Some(ts) = tables_by_name.get(table) {
+                        let proj_cols: Vec<String> = if returning.iter().any(|c| c == "*") {
+                            ts.cols.iter().map(|(c, _)| c.clone()).collect()
+                        } else {
+                            returning.clone()
+                        };
+                        let col_types: BTreeMap<&str, ColType> =
+                            ts.cols.iter().map(|(c, t)| (c.as_str(), *t)).collect();
+                        let row_fmt = proj_cols
+                            .iter()
+                            .map(|c| match col_types.get(c.as_str()).copied().unwrap_or(ColType::Text) {
+                                ColType::Text => format!("(IF r.{} = \"__NULL__\" THEN \"NULL\" ELSE r.{})", c, c),
+                                ColType::Int => format!("ToString(r.{})", c),
+                                ColType::Bool => format!("(IF r.{} THEN \"t\" ELSE \"f\")", c),
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" \\o \",\" \\o ");
+                        out.push_str(&format!(
+                            "RECURSIVE RetFmt_{}(_, _, _)\nRetFmt_{}(seq, mset, view) == IF Len(seq) = 0 THEN <<>> ELSE LET rk == seq[1] r == view[rk] rest == RetFmt_{}(SubSeq(seq, 2, Len(seq)), mset, view) IN IF rk \\in mset THEN <<{}>> \\o rest ELSE rest\n",
+                            n.id, n.id, n.id, row_fmt
+                        ));
+                        out.push_str(&format!(
+                            "FmtRet_{}(mset, view) == LET rs == RetFmt_{}(TableSeq_{}, mset, view) IN IF Len(rs) = 0 THEN \"rows:0\" ELSE \"rows:\" \\o JoinSeq(rs, \";\")\n",
+                            n.id, n.id, table
+                        ));
+                    }
+                }
             }
-            SqlOp::Delete { pred, .. } => {
+            SqlOp::Delete { table, pred, returning } => {
                 out.push_str(&format!(
                     "Pred_{}(r) == r.exists /\\ ({})\n",
                     n.id,
                     tla_pred(pred, "r")
                 ));
+                if !returning.is_empty() {
+                    if let Some(ts) = tables_by_name.get(table) {
+                        let proj_cols: Vec<String> = if returning.iter().any(|c| c == "*") {
+                            ts.cols.iter().map(|(c, _)| c.clone()).collect()
+                        } else {
+                            returning.clone()
+                        };
+                        let col_types: BTreeMap<&str, ColType> =
+                            ts.cols.iter().map(|(c, t)| (c.as_str(), *t)).collect();
+                        let row_fmt = proj_cols
+                            .iter()
+                            .map(|c| match col_types.get(c.as_str()).copied().unwrap_or(ColType::Text) {
+                                ColType::Text => format!("(IF r.{} = \"__NULL__\" THEN \"NULL\" ELSE r.{})", c, c),
+                                ColType::Int => format!("ToString(r.{})", c),
+                                ColType::Bool => format!("(IF r.{} THEN \"t\" ELSE \"f\")", c),
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" \\o \",\" \\o ");
+                        out.push_str(&format!(
+                            "RECURSIVE RetFmt_{}(_, _, _)\nRetFmt_{}(seq, mset, view) == IF Len(seq) = 0 THEN <<>> ELSE LET rk == seq[1] r == view[rk] rest == RetFmt_{}(SubSeq(seq, 2, Len(seq)), mset, view) IN IF rk \\in mset THEN <<{}>> \\o rest ELSE rest\n",
+                            n.id, n.id, n.id, row_fmt
+                        ));
+                        out.push_str(&format!(
+                            "FmtRet_{}(mset, view) == LET rs == RetFmt_{}(TableSeq_{}, mset, view) IN IF Len(rs) = 0 THEN \"rows:0\" ELSE \"rows:\" \\o JoinSeq(rs, \";\")\n",
+                            n.id, n.id, table
+                        ));
+                    }
+                }
             }
             SqlOp::Insert {
                 table,
                 cols,
                 values,
-                ..
+                on_conflict,
+                returning,
             } => {
                 if let Some(ts) = tables_by_name.get(table) {
                     let mut row_vals = BTreeMap::new();
@@ -473,6 +554,39 @@ pub fn generate_model(input: &ModelInput, tree: &ProgramTree) -> GeneratedModel 
                         n.id,
                         fields.join(", ")
                     ));
+                    if let ConflictAction::DoUpdate(sets) = on_conflict {
+                        let mut excepts = Vec::new();
+                        for (col, expr) in sets {
+                            excepts.push(format!("!.{} = {}", col, tla_expr_ir(expr, "r")));
+                        }
+                        out.push_str(&format!(
+                            "ApplyConflict_{}(r) == [r EXCEPT {}]\n",
+                            n.id,
+                            excepts.join(", ")
+                        ));
+                    }
+                    if !returning.is_empty() {
+                        let proj_cols: Vec<String> = if returning.iter().any(|c| c == "*") {
+                            ts.cols.iter().map(|(c, _)| c.clone()).collect()
+                        } else {
+                            returning.clone()
+                        };
+                        let col_types: BTreeMap<&str, ColType> =
+                            ts.cols.iter().map(|(c, t)| (c.as_str(), *t)).collect();
+                        let row_fmt = proj_cols
+                            .iter()
+                            .map(|c| match col_types.get(c.as_str()).copied().unwrap_or(ColType::Text) {
+                                ColType::Text => format!("(IF r.{} = \"__NULL__\" THEN \"NULL\" ELSE r.{})", c, c),
+                                ColType::Int => format!("ToString(r.{})", c),
+                                ColType::Bool => format!("(IF r.{} THEN \"t\" ELSE \"f\")", c),
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" \\o \",\" \\o ");
+                        out.push_str(&format!(
+                            "FmtInsRet_{}(r) == \"rows:\" \\o ({})\n",
+                            n.id, row_fmt
+                        ));
+                    }
                 }
             }
             _ => {}
@@ -772,6 +886,8 @@ pub fn generate_model(input: &ModelInput, tree: &ProgramTree) -> GeneratedModel 
                 lock,
                 nowait,
                 skip_locked,
+                agg,
+                limit,
                 ..
             } => {
                 let ser_read_upd = if uses_ser {
@@ -782,6 +898,7 @@ pub fn generate_model(input: &ModelInput, tree: &ProgramTree) -> GeneratedModel 
                 } else {
                     String::new()
                 };
+                let use_limit_keys = agg.is_none() && limit.is_some();
                 match lock {
                     LockMode::None => {
                         b.push_str(&format!(
@@ -797,14 +914,35 @@ pub fn generate_model(input: &ModelInput, tree: &ProgramTree) -> GeneratedModel 
                             "slock' = [rk \\in RowKeys |-> IF t.in /\\ rk \\in matched THEN slock[rk] \\cup {p} ELSE slock[rk]] /\\ UNCHANGED xlock"
                         };
                         if *skip_locked {
+                            let matched_expr = if use_limit_keys {
+                                format!("LET ks == SelMatchKeys_{}(v, skip) IN {{ks[i] : i \\in 1..Len(ks)}}", n.id)
+                            } else {
+                                format!("{{rk \\in TableSet_{} : rk \\notin skip /\\ Pred_{}(v[rk])}}", table, n.id)
+                            };
                             b.push_str(&format!(
-                                "LET t == T0(p) IN IF t.aborted THEN Go(p, \"err:25P02\", t) /\\ DbSame /\\ UNCHANGED effects{}{} ELSE LET v == LatestView(t) skip == {{rk \\in TableSet_{} : ~{}(p, rk)}} matched == {{rk \\in TableSet_{} : rk \\notin skip /\\ Pred_{}(v[rk])}} IN Go(p, FmtSel_{}(v, skip), t) /\\ {} /\\ UNCHANGED <<db, clock, illegal, effects>>{}{})",
-                                ser_unch, sp_unch, table, free_fn, table, n.id, n.id, lock_upd, ser_read_upd, sp_unch
+                                "LET t == T0(p) IN IF t.aborted THEN Go(p, \"err:25P02\", t) /\\ DbSame /\\ UNCHANGED effects{}{} ELSE LET v == LatestView(t) skip == {{rk \\in TableSet_{} : ~{}(p, rk)}} matched == ({}) IN Go(p, FmtSel_{}(v, skip), t) /\\ {} /\\ UNCHANGED <<db, clock, illegal, effects>>{}{})",
+                                ser_unch, sp_unch, table, free_fn, matched_expr, n.id, lock_upd, ser_read_upd, sp_unch
                             ));
                         } else if *nowait {
                             b.push_str(&format!(
                                 "LET t == T0(p) IN IF t.aborted THEN Go(p, \"err:25P02\", t) /\\ DbSame /\\ UNCHANGED effects{}{} ELSE LET v == LatestView(t) cand == {{rk \\in TableSet_{} : Pred_{}(v[rk])}} IN IF \\E rk \\in cand : ~{}(p, rk) THEN Go(p, \"err:55P03\", AbortTx(t)) /\\ DbSame /\\ UNCHANGED effects{}{} ELSE IF Snapshotting(t) /\\ (\\E rk \\in cand : rk \\notin t.dirty /\\ db[rk].ver > t.snapClock) THEN Go(p, \"err:40001\", AbortTx(t)) /\\ DbSame /\\ UNCHANGED effects{}{} ELSE LET matched == cand IN Go(p, FmtSel_{}(v, {{}}), t) /\\ {} /\\ UNCHANGED <<db, clock, illegal, effects>>{}{})",
                                 ser_unch, sp_unch, table, n.id, free_fn, ser_unch, sp_unch, ser_unch, sp_unch, n.id, lock_upd, ser_read_upd, sp_unch
+                            ));
+                        } else if input.detect_deadlocks {
+                            b.push_str(&format!(
+                                "LET t == T0(p) IN IF t.aborted THEN Go(p, \"err:25P02\", t) /\\ DbSame /\\ UNCHANGED effects{}{} ELSE \
+                                 IF t.wait = {{}} /\\ (\\E rk \\in {{rk \\in TableSet_{} : Pred_{}(View(t)[rk])}} : ~{}(p, rk)) THEN \
+                                   (LET w == {{rk \\in TableSet_{} : Pred_{}(View(t)[rk]) /\\ ~{}(p, rk)}} IN \
+                                    pc' = pc /\\ lastObs' = lastObs /\\ tx' = [tx EXCEPT ![p] = [t EXCEPT !.wait = w]] /\\ who' = \"WAIT:\" \\o p /\\ UNCHANGED crashed /\\ DbSame /\\ UNCHANGED effects{}{}) \
+                                 ELSE \
+                                   LET v0 == View(t) cand0 == {{rk \\in TableSet_{} : Pred_{}(v0[rk])}} IN \
+                                   (\\A rk \\in (cand0 \\cup t.wait) : {}(p, rk)) /\\ \
+                                   IF Snapshotting(t) /\\ (\\E rk \\in cand0 : rk \\notin t.dirty /\\ db[rk].ver > t.snapClock) THEN \
+                                     Go(p, \"err:40001\", AbortTx([t EXCEPT !.wait = {{}}])) /\\ DbSame /\\ UNCHANGED effects{}{} \
+                                   ELSE LET v == LatestView(t) matched == {{rk \\in TableSet_{} : Pred_{}(v[rk])}} t_clr == [t EXCEPT !.wait = {{}}] IN \
+                                     (\\A rk \\in matched : {}(p, rk)) /\\ \
+                                     pc' = [pc EXCEPT ![p] = NextNode(pc[p], FmtSel_{}(v, {{}}))] /\\ lastObs' = [lastObs EXCEPT ![p] = FmtSel_{}(v, {{}})] /\\ tx' = [tx EXCEPT ![p] = t_clr] /\\ who' = (IF t.wait /= {{}} THEN \"RESUME:\" \\o p ELSE p) /\\ UNCHANGED crashed /\\ {} /\\ UNCHANGED <<db, clock, illegal, effects>>{}{})",
+                                ser_unch, sp_unch, table, n.id, free_fn, table, n.id, free_fn, ser_unch, sp_unch, table, n.id, free_fn, ser_unch, sp_unch, table, n.id, free_fn, n.id, n.id, lock_upd, ser_read_upd, sp_unch
                             ));
                         } else {
                             b.push_str(&format!(
@@ -815,11 +953,7 @@ pub fn generate_model(input: &ModelInput, tree: &ProgramTree) -> GeneratedModel 
                     }
                 }
             }
-            SqlOp::Update { table, .. } => {
-                // Under RC: lock rows matching latest committed state (blocking if locked by another tx),
-                // then re-evaluate Pred on LatestView (EvalPlanQual!).
-                // Under RR/SER: find rows matching View(t); wait for locks on them; if any was modified since
-                // t.snapClock, abort with 40001 (first-updater-wins); under SER, also check SSI rwEdges!
+            SqlOp::Update { table, returning, .. } => {
                 let ser_upd = if uses_ser {
                     "LET newEdges == rwEdges \\cup RwOnWrite(p, t, matched, newBuf) IN IF t.iso = \"ser\" /\\ SsiWriteConflict(p, newEdges) THEN Go(p, \"err:40001\", AbortTx(t)) /\\ DbSame /\\ UNCHANGED <<effects, readRows, readPreds, wroteRows, rwEdges>> ELSE "
                 } else {
@@ -830,23 +964,65 @@ pub fn generate_model(input: &ModelInput, tree: &ProgramTree) -> GeneratedModel 
                 } else {
                     ""
                 };
+                let obs_expr = if !returning.is_empty() {
+                    format!("FmtRet_{}(matched, newBuf)", n.id)
+                } else {
+                    "\"n\" \\o ToString(Cardinality(matched))".to_string()
+                };
+                let dl_prefix = if input.detect_deadlocks {
+                    format!(
+                        "IF t.wait = {{}} /\\ (\\E rk \\in {{rk \\in TableSet_{} : Pred_{}(LatestView(t)[rk])}} : ~FreeX(p, rk)) THEN \
+                           (LET w == {{rk \\in TableSet_{} : Pred_{}(LatestView(t)[rk]) /\\ ~FreeX(p, rk)}} IN \
+                            pc' = pc /\\ lastObs' = lastObs /\\ tx' = [tx EXCEPT ![p] = [t EXCEPT !.wait = w]] /\\ who' = \"WAIT:\" \\o p /\\ UNCHANGED crashed /\\ DbSame /\\ UNCHANGED effects{}{}) \
+                         ELSE ",
+                        table, n.id, table, n.id, ser_unch, sp_unch
+                    )
+                } else {
+                    String::new()
+                };
+                let wait_guard = if input.detect_deadlocks {
+                    "(\\A rk \\in (waitSet \\cup t.wait) : FreeX(p, rk))"
+                } else {
+                    "(\\A rk \\in waitSet : FreeX(p, rk))"
+                };
+                let t2_expr = if input.detect_deadlocks {
+                    "[t EXCEPT !.wait = {}, !.dirty = t.dirty \\cup matched, !.buf = newBuf]"
+                } else {
+                    "[t EXCEPT !.dirty = t.dirty \\cup matched, !.buf = newBuf]"
+                };
+                let who_in_tx = if input.detect_deadlocks {
+                    format!(
+                        "pc' = [pc EXCEPT ![p] = NextNode(pc[p], {})] /\\ lastObs' = [lastObs EXCEPT ![p] = {}] /\\ tx' = [tx EXCEPT ![p] = t2] /\\ who' = (IF t.wait /= {{}} THEN \"RESUME:\" \\o p ELSE p) /\\ UNCHANGED crashed",
+                        obs_expr, obs_expr
+                    )
+                } else {
+                    format!("Go(p, {}, t2)", obs_expr)
+                };
+                let who_auto = if input.detect_deadlocks {
+                    format!(
+                        "pc' = [pc EXCEPT ![p] = NextNode(pc[p], {})] /\\ lastObs' = [lastObs EXCEPT ![p] = {}] /\\ tx' = [tx EXCEPT ![p] = NoTx] /\\ who' = (IF t.wait /= {{}} THEN \"RESUME:\" \\o p ELSE p) /\\ UNCHANGED crashed",
+                        obs_expr, obs_expr
+                    )
+                } else {
+                    format!("Go(p, {}, NoTx)", obs_expr)
+                };
                 b.push_str(&format!(
                     "LET t == T0(p) IN IF t.aborted THEN Go(p, \"err:25P02\", t) /\\ DbSame /\\ UNCHANGED effects{}{} ELSE \
-                     LET v0 == View(t) cand0 == {{rk \\in TableSet_{} : Pred_{}(v0[rk])}} \
+                     {}LET v0 == View(t) cand0 == {{rk \\in TableSet_{} : Pred_{}(v0[rk])}} \
                          vL == LatestView(t) candL == {{rk \\in TableSet_{} : Pred_{}(vL[rk])}} \
                          waitSet == IF Snapshotting(t) THEN cand0 ELSE candL IN \
-                     (\\A rk \\in waitSet : FreeX(p, rk)) /\\ \
+                     {} /\\ \
                      IF Snapshotting(t) /\\ (\\E rk \\in cand0 : rk \\notin t.dirty /\\ db[rk].ver > t.snapClock) \
-                       THEN Go(p, \"err:40001\", AbortTx(t)) /\\ DbSame /\\ UNCHANGED effects{}{} \
+                       THEN Go(p, \"err:40001\", AbortTx([t EXCEPT !.wait = {{}}])) /\\ DbSame /\\ UNCHANGED effects{}{} \
                      ELSE LET matched == IF Snapshotting(t) THEN cand0 ELSE candL \
                               base == IF Snapshotting(t) THEN v0 ELSE vL \
                               newBuf == [rk \\in RowKeys |-> IF rk \\in matched THEN ApplyUpd_{}(base[rk]) ELSE t.buf[rk]] \
-                              t2 == [t EXCEPT !.dirty = t.dirty \\cup matched, !.buf = newBuf] IN \
+                              t2 == {} IN \
                           {}IF t.in THEN \
-                            Go(p, \"n\" \\o ToString(Cardinality(matched)), t2) /\\ xlock' = [rk \\in RowKeys |-> IF rk \\in matched THEN p ELSE xlock[rk]] /\\ UNCHANGED <<db, clock, slock, illegal, effects>>{}{} \
+                            {} /\\ xlock' = [rk \\in RowKeys |-> IF rk \\in matched THEN p ELSE xlock[rk]] /\\ UNCHANGED <<db, clock, slock, illegal, effects>>{}{} \
                           ELSE \
-                            Go(p, \"n\" \\o ToString(Cardinality(matched)), NoTx) /\\ CommitDb(p, t2) /\\ UNCHANGED effects{}{})",
-                    ser_unch, sp_unch, table, n.id, table, n.id, ser_unch, sp_unch, n.id, ser_upd, ser_post, sp_unch, ser_post, sp_unch
+                            {} /\\ CommitDb(p, t2) /\\ UNCHANGED effects{}{})",
+                    ser_unch, sp_unch, dl_prefix, table, n.id, table, n.id, wait_guard, ser_unch, sp_unch, n.id, t2_expr, ser_upd, who_in_tx, ser_post, sp_unch, who_auto, ser_post, sp_unch
                 ));
             }
             SqlOp::Delete { table, .. } => {
@@ -900,7 +1076,7 @@ pub fn generate_model(input: &ModelInput, tree: &ProgramTree) -> GeneratedModel 
                 cols,
                 values,
                 on_conflict,
-                ..
+                returning,
             } => {
                 if let Some(ts) = tables_by_name.get(table) {
                     let mut row_vals = BTreeMap::new();
@@ -921,7 +1097,11 @@ pub fn generate_model(input: &ModelInput, tree: &ProgramTree) -> GeneratedModel 
                         .map(pk_str)
                         .unwrap_or_else(|| "0".into());
                     let rk = tla_str(&format!("{}:{}", table, pk));
-                    let onc = *on_conflict == ConflictAction::DoNothing;
+                    let ins_obs = if !returning.is_empty() {
+                        format!("FmtInsRet_{}(InsRow_{})", n.id, n.id)
+                    } else {
+                        "\"n1\"".to_string()
+                    };
                     let ser_post = if uses_ser {
                         format!(
                             " /\\ wroteRows' = [wroteRows EXCEPT ![p] = @ \\cup {{{}}}] /\\ rwEdges' = rwEdges \\cup RwOnWrite(p, t, {{{}}}, newBuf) /\\ UNCHANGED <<readRows, readPreds>>",
@@ -930,16 +1110,34 @@ pub fn generate_model(input: &ModelInput, tree: &ProgramTree) -> GeneratedModel 
                     } else {
                         String::new()
                     };
-                    let conflict_branch = if onc {
-                        format!(
-                            "IF Snapshotting(t) /\\ db[{}].ver > t.snapClock THEN Go(p, \"err:40001\", AbortTx(t)) /\\ DbSame /\\ UNCHANGED effects{}{} ELSE Go(p, \"n0\", t) /\\ DbSame /\\ UNCHANGED effects{}{}",
-                            rk, ser_unch, sp_unch, ser_unch, sp_unch
-                        )
-                    } else {
-                        format!(
-                            "Go(p, \"err:23505\", AbortTx(t)) /\\ DbSame /\\ UNCHANGED effects{}{}",
-                            ser_unch, sp_unch
-                        )
+                    let conflict_branch = match on_conflict {
+                        ConflictAction::DoNothing => {
+                            let zero_obs = if !returning.is_empty() { "\"rows:0\"" } else { "\"n0\"" };
+                            format!(
+                                "IF Snapshotting(t) /\\ db[{}].ver > t.snapClock THEN Go(p, \"err:40001\", AbortTx(t)) /\\ DbSame /\\ UNCHANGED effects{}{} ELSE Go(p, {}, t) /\\ DbSame /\\ UNCHANGED effects{}{}",
+                                rk, ser_unch, sp_unch, zero_obs, ser_unch, sp_unch
+                            )
+                        }
+                        ConflictAction::DoUpdate(_) => {
+                            let upd_obs = if !returning.is_empty() {
+                                format!("FmtInsRet_{}(updRow)", n.id)
+                            } else {
+                                "\"n1\"".to_string()
+                            };
+                            format!(
+                                "IF Snapshotting(t) /\\ db[{}].ver > t.snapClock THEN Go(p, \"err:40001\", AbortTx(t)) /\\ DbSame /\\ UNCHANGED effects{}{} ELSE \
+                                 LET curRow == LatestView(t)[{}] updRow == ApplyConflict_{}(curRow) newBuf == [t.buf EXCEPT ![{}] = updRow] t2 == [t EXCEPT !.dirty = t.dirty \\cup {{{}}}, !.buf = newBuf] IN \
+                                 IF t.in THEN Go(p, {}, t2) /\\ xlock' = [xlock EXCEPT ![{}] = p] /\\ UNCHANGED <<db, clock, slock, illegal, effects>>{}{} \
+                                 ELSE Go(p, {}, NoTx) /\\ CommitDb(p, t2) /\\ UNCHANGED effects{}{}",
+                                rk, ser_unch, sp_unch, rk, n.id, rk, rk, upd_obs, rk, ser_post, sp_unch, upd_obs, ser_post, sp_unch
+                            )
+                        }
+                        ConflictAction::Error => {
+                            format!(
+                                "Go(p, \"err:23505\", AbortTx(t)) /\\ DbSame /\\ UNCHANGED effects{}{}",
+                                ser_unch, sp_unch
+                            )
+                        }
                     };
                     let ser_ins_check = if uses_ser {
                         format!(
@@ -954,9 +1152,9 @@ pub fn generate_model(input: &ModelInput, tree: &ProgramTree) -> GeneratedModel 
                          FreeX(p, {}) /\\ \
                          IF db[{}].exists \\/ ({} \\in t.dirty /\\ t.buf[{}].exists) THEN ({}) \
                          ELSE LET newBuf == [t.buf EXCEPT ![{}] = InsRow_{}] t2 == [t EXCEPT !.dirty = t.dirty \\cup {{{}}}, !.buf = newBuf] IN \
-                              {}IF t.in THEN Go(p, \"n1\", t2) /\\ xlock' = [xlock EXCEPT ![{}] = p] /\\ UNCHANGED <<db, clock, slock, illegal, effects>>{}{} \
-                              ELSE Go(p, \"n1\", NoTx) /\\ CommitDb(p, t2) /\\ UNCHANGED effects{}{})",
-                        ser_unch, sp_unch, rk, rk, rk, rk, conflict_branch, rk, n.id, rk, ser_ins_check, rk, ser_post, sp_unch, ser_post, sp_unch
+                              {}IF t.in THEN Go(p, {}, t2) /\\ xlock' = [xlock EXCEPT ![{}] = p] /\\ UNCHANGED <<db, clock, slock, illegal, effects>>{}{} \
+                              ELSE Go(p, {}, NoTx) /\\ CommitDb(p, t2) /\\ UNCHANGED effects{}{})",
+                        ser_unch, sp_unch, rk, rk, rk, rk, conflict_branch, rk, n.id, rk, ser_ins_check, ins_obs, rk, ser_post, sp_unch, ins_obs, ser_post, sp_unch
                     ));
                 } else {
                     b.push_str(&format!(
@@ -1049,6 +1247,20 @@ pub fn generate_model(input: &ModelInput, tree: &ProgramTree) -> GeneratedModel 
                 ));
                 inv_names.push(name.clone());
             }
+            InvariantSpec::SumMin {
+                name,
+                table,
+                col,
+                min_sum,
+            } => {
+                out.push_str(&format!(
+                    "RECURSIVE TableSum_{}(_, _)\n\
+                     TableSum_{}(seq, d) == IF Len(seq) = 0 THEN 0 ELSE (IF d[seq[1]].exists THEN d[seq[1]].{} ELSE 0) + TableSum_{}(SubSeq(seq, 2, Len(seq)), d)\n\
+                     {} == TableSum_{}(TableSeq_{}, db) >= {}\n",
+                    name, name, col, name, name, name, table, min_sum
+                ));
+                inv_names.push(name.clone());
+            }
             InvariantSpec::EffectsAtMostOnce { name, effects: es } => {
                 let s = es.iter().map(|e| tla_str(e)).collect::<Vec<_>>().join(", ");
                 out.push_str(&format!(
@@ -1062,6 +1274,13 @@ pub fn generate_model(input: &ModelInput, tree: &ProgramTree) -> GeneratedModel 
                 inv_names.push(name.clone());
             }
         }
+    }
+
+    if input.detect_deadlocks {
+        out.push_str(
+            "NoDeadlock == ~(\\E p, q \\in Procs : p # q /\\ (\\E rk \\in tx[p].wait : xlock[rk] = q) /\\ (\\E rk2 \\in tx[q].wait : xlock[rk2] = p))\n",
+        );
+        inv_names.push("NoDeadlock".to_string());
     }
 
     out.push_str("====\n");
