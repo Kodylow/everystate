@@ -346,6 +346,27 @@ except in a few rare forms, which are reported as errors: a selector applied to 
 in a standard module, the left operand of `a /\ b /\ c` written without parentheses, the argument tuple of
 `f[a, b]`, and the body of a recursive function definition (`docs/TLC_NOTES.md`, section 12).
 
+## PostgreSQL Concurrency Oracle (`everystate race` & `everystate pg-proxy`)
+
+In addition to general-purpose TLA+ model checking (`everystate <Spec.tla>`) and trace conformance (`everystate conform`), this fork includes a native Rust, zero-code-change PostgreSQL 18 wire-protocol concurrency oracle:
+
+- **`everystate race --app-spec <spec.json> --auto`**: starts your unmodified app behind a transparent PostgreSQL v3 wire proxy, learns the SQL program tree off the wire, model-checks all concurrent interleavings for serializability violations and deadlocks (no handwritten invariants required), and confirms every counterexample on real PostgreSQL 18.
+- **Deterministic repros & HTML traces**: pass `--repro-out <file.json>` to save a failing interleaving, `--repro <file.json>` to replay it deterministically before/after a fix, and `--report <trace.html>` for a self-contained visual trace.
+- **Standalone proxy**: `everystate pg-proxy --listen 127.0.0.1:15432 --upstream 127.0.0.1:5432` inspects/forwards wire traffic directly.
+- **Built-in Hermitage + PG18 suite**: `everystate race --hermitage` runs 25 isolation, locking, and savepoint checks against local PostgreSQL.
+
+Prebuilt Linux `x86_64` binary (fast install without Rust):
+
+```sh
+curl -fsSL https://github.com/Kodylow/everystate/releases/latest/download/everystate-linux-x86_64.tar.gz | tar -xz -C /usr/local/bin
+```
+
+Or build from source:
+
+```sh
+cargo install --git https://github.com/Kodylow/everystate
+```
+
 ## Development
 
 ```sh
