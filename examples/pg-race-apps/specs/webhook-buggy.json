@@ -1,0 +1,15 @@
+{
+  "name": "webhook-python-buggy",
+  "app_cmd": ["env", "WEBHOOK_MODE=buggy", "python3", "/root/everystate/examples/pg-race-apps/webhook-python/app.py"],
+  "app_port": 18083,
+  "setup_sql": "DROP TABLE IF EXISTS orders, processed_events CASCADE; CREATE TABLE orders (id int primary key, status text not null, receipts int not null); CREATE TABLE processed_events (event_id text primary key); INSERT INTO orders (id, status, receipts) VALUES (1, 'pending', 0);",
+  "tables": ["orders", "processed_events"],
+  "invariants": [
+    { "Custom": { "name": "ReceiptAtMostOnce", "expr": "db[\"orders:1\"].receipts <= 1" } }
+  ],
+  "requests": [
+    { "actor": "delivery1", "method": "POST", "path": "/webhook", "body": "{\"order_id\":1,\"event_id\":\"evt_99\"}" },
+    { "actor": "delivery2", "method": "POST", "path": "/webhook", "body": "{\"order_id\":1,\"event_id\":\"evt_99\"}" }
+  ],
+  "real_check_sql": "SELECT 'duplicate receipt: order ' || id || ' receipts=' || receipts FROM orders WHERE receipts > 1"
+}

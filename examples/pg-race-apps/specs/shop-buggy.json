@@ -1,0 +1,15 @@
+{
+  "name": "shop-node-buggy",
+  "app_cmd": ["env", "SHOP_MODE=buggy", "NODE_PATH=/root/everystate/race/node_modules", "node", "/root/everystate/examples/pg-race-apps/shop-node/server.mjs"],
+  "app_port": 18082,
+  "setup_sql": "DROP TABLE IF EXISTS inventory CASCADE; CREATE TABLE inventory (id int primary key, stock int not null); INSERT INTO inventory (id, stock) VALUES (1, 1);",
+  "tables": ["inventory"],
+  "invariants": [
+    { "NonNegative": { "name": "NoOversell", "table": "inventory", "col": "stock", "min": 0 } }
+  ],
+  "requests": [
+    { "actor": "buyer1", "method": "POST", "path": "/checkout", "body": "{\"sku_id\":1,\"qty\":1}" },
+    { "actor": "buyer2", "method": "POST", "path": "/checkout", "body": "{\"sku_id\":1,\"qty\":1}" }
+  ],
+  "real_check_sql": "SELECT 'oversold: sku ' || id || ' stock=' || stock FROM inventory WHERE stock < 0"
+}

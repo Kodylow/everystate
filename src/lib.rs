@@ -19,6 +19,8 @@ pub mod model;
 pub mod modules;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod par;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod pg;
 pub mod parser;
 pub mod pcal;
 pub mod pprint;
