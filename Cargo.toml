@@ -21,6 +21,10 @@ path = "src/main.rs"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 mimalloc = { version = "0.1.52", default-features = false, features = ["v2"] }
+sqlparser = "0.53"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+postgres = "0.19"
 
 [profile.release]
 opt-level = 3

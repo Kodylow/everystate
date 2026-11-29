@@ -1,0 +1,15 @@
+{
+  "name": "ledger-python-buggy",
+  "app_cmd": ["env", "LEDGER_MODE=buggy", "python3", "/root/everystate/examples/pg-race-apps/ledger-python/app.py"],
+  "app_port": 18081,
+  "setup_sql": "DROP TABLE IF EXISTS accounts CASCADE; CREATE TABLE accounts (id int primary key, balance int not null); INSERT INTO accounts (id, balance) VALUES (1, 100);",
+  "tables": ["accounts"],
+  "invariants": [
+    { "NonNegative": { "name": "NoOverdraft", "table": "accounts", "col": "balance", "min": 0 } }
+  ],
+  "requests": [
+    { "actor": "withdraw1", "method": "POST", "path": "/withdraw", "body": "{\"account_id\":1,\"amount\":80}" },
+    { "actor": "withdraw2", "method": "POST", "path": "/withdraw", "body": "{\"account_id\":1,\"amount\":80}" }
+  ],
+  "real_check_sql": "SELECT 'overdraft: account ' || id || ' balance=' || balance FROM accounts WHERE balance < 0"
+}
