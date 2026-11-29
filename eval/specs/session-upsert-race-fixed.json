@@ -1,0 +1,30 @@
+{
+  "name": "session-upsert-race-fixed",
+  "app_cmd": [
+    "env",
+    "NODE_PATH=/tmp/eval-node-deps/node_modules",
+    "node",
+    "eval/apps/node_eval_server.cjs"
+  ],
+  "app_port": 19206,
+  "health_path": "/health",
+  "setup_sql": "DROP TABLE IF EXISTS user_sessions;CREATE TABLE user_sessions (sid TEXT PRIMARY KEY, visits INT NOT NULL, updated_at TIMESTAMP NOT NULL DEFAULT NOW());INSERT INTO user_sessions (sid, visits) VALUES ('sess-1', 1);",
+  "tables": [
+    "user_sessions"
+  ],
+  "invariants": [],
+  "requests": [
+    {
+      "actor": "conn1",
+      "method": "POST",
+      "path": "/fixed/session-upsert-race",
+      "body": "{\"sid\": \"sess-1\"}"
+    },
+    {
+      "actor": "conn2",
+      "method": "POST",
+      "path": "/fixed/session-upsert-race",
+      "body": "{\"sid\": \"sess-1\"}"
+    }
+  ]
+}

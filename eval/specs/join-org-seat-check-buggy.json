@@ -1,0 +1,31 @@
+{
+  "name": "join-org-seat-check-buggy",
+  "app_cmd": [
+    "env",
+    "NODE_PATH=/tmp/eval-node-deps/node_modules",
+    "node",
+    "eval/apps/node_eval_server.cjs"
+  ],
+  "app_port": 19103,
+  "health_path": "/health",
+  "setup_sql": "DROP TABLE IF EXISTS org_members, orgs;CREATE TABLE orgs (id INT PRIMARY KEY, seat_limit INT NOT NULL);CREATE TABLE org_members (id SERIAL PRIMARY KEY, org_id INT NOT NULL, email TEXT NOT NULL);INSERT INTO orgs VALUES (1, 1);",
+  "tables": [
+    "orgs",
+    "org_members"
+  ],
+  "invariants": [],
+  "requests": [
+    {
+      "actor": "conn1",
+      "method": "POST",
+      "path": "/buggy/join-org-seat-check",
+      "body": "{\"org_id\": 1, \"email\": \"a@replit.com\"}"
+    },
+    {
+      "actor": "conn2",
+      "method": "POST",
+      "path": "/buggy/join-org-seat-check",
+      "body": "{\"org_id\": 1, \"email\": \"b@replit.com\"}"
+    }
+  ]
+}

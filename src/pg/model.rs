@@ -9,7 +9,7 @@
 //! - Multi-row/multi-table invariants (state transitions, numeric bounds, sum conservation,
 //!   at-most-once side effects, and custom anomaly assertions).
 
-use crate::pg::sql::{Agg, ConflictAction, ExprIr, LockMode, Pred, SqlOp, Val};
+use crate::pg::sql::{Agg, ConflictAction, ExprIr, LockMode, Pred, SelectExtra, SqlOp, Val};
 use crate::pg::tree::ProgramTree;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -72,6 +72,13 @@ pub enum InvariantSpec {
     },
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SerialBaseline {
+    pub db: BTreeMap<String, Vec<BTreeMap<String, Val>>>,
+    #[serde(default)]
+    pub committed: BTreeMap<String, bool>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ModelInput {
     pub module_name: String,
@@ -80,6 +87,7 @@ pub struct ModelInput {
     pub invariants: Vec<InvariantSpec>,
     pub allow_crash: bool,
     pub detect_deadlocks: bool,
+    pub serial_baselines: Vec<SerialBaseline>,
 }
 
 pub struct GeneratedModel {
@@ -150,6 +158,16 @@ fn tla_expr_ir(expr: &ExprIr, row_var: &str) -> String {
         ExprIr::Col(c) => format!("{}.{}", row_var, c),
         ExprIr::Add(c, n) => format!("{}.{} + {}", row_var, c, n),
         ExprIr::Sub(c, n) => format!("{}.{} - {}", row_var, c, n),
+        ExprIr::CaseWhen {
+            pred,
+            then_val,
+            else_val,
+        } => format!(
+            "(IF {} THEN {} ELSE {})",
+            tla_pred(pred, row_var),
+            tla_val(then_val),
+            tla_val(else_val)
+        ),
     }
 }
 
@@ -193,52 +211,72 @@ pub fn generate_model(input: &ModelInput, tree: &ProgramTree) -> GeneratedModel 
             table,
             cols,
             values,
+            extra_rows,
             ..
         } = &node.op
         {
             if let Some(ts) = tables_by_name.get(table) {
-                let mut row_vals = BTreeMap::new();
-                for (i, c) in cols.iter().enumerate() {
-                    if let Some(v) = values.get(i) {
-                        row_vals.insert(c.clone(), v.clone());
-                    }
-                }
-                if cols.is_empty() {
-                    for (i, (cname, _)) in ts.cols.iter().enumerate() {
-                        if let Some(v) = values.get(i) {
-                            row_vals.insert(cname.clone(), v.clone());
+                for vals in std::iter::once(values).chain(extra_rows.iter()) {
+                    let mut row_vals = BTreeMap::new();
+                    for (i, c) in cols.iter().enumerate() {
+                        if let Some(v) = vals.get(i) {
+                            row_vals.insert(c.clone(), v.clone());
                         }
                     }
-                }
-                if let Some(pk_val) = row_vals.get(&ts.pk_col) {
-                    let pk = pk_str(pk_val);
-                    let rk = format!("{}:{}", table, pk);
-                    if !initial_row_map.contains_key(&rk) {
-                        row_keys_by_table
-                            .entry(table.clone())
-                            .or_default()
-                            .push(rk.clone());
-                        initial_row_map.insert(rk, (table.clone(), row_vals, false));
+                    if cols.is_empty() {
+                        for (i, (cname, _)) in ts.cols.iter().enumerate() {
+                            if let Some(v) = vals.get(i) {
+                                row_vals.insert(cname.clone(), v.clone());
+                            }
+                        }
                     }
-                } else {
-                    // Auto-increment SERIAL/IDENTITY insert: reserve one slot per actor/insert node
-                    *auto_insert_counts.entry(table.clone()).or_insert(0) += 1;
+                    let is_auto_pk = match row_vals.get(&ts.pk_col) {
+                        None => true,
+                        Some(Val::Str(s)) if s == "__uuid__" => true,
+                        _ => false,
+                    };
+                    if !is_auto_pk {
+                        let pk_val = row_vals.get(&ts.pk_col).unwrap();
+                        let pk = pk_str(pk_val);
+                        let rk = format!("{}:{}", table, pk);
+                        if !initial_row_map.contains_key(&rk) {
+                            row_keys_by_table
+                                .entry(table.clone())
+                                .or_default()
+                                .push(rk.clone());
+                            initial_row_map.insert(rk, (table.clone(), row_vals, false));
+                        }
+                    } else {
+                        // Auto-increment SERIAL/IDENTITY or gen_random_uuid() insert
+                        *auto_insert_counts.entry(table.clone()).or_insert(0) += 1;
+                    }
                 }
             }
+        } else if let SqlOp::CteUpdateInsert { insert_table, .. } = &node.op {
+            *auto_insert_counts.entry(insert_table.clone()).or_insert(0) += 1;
         }
     }
     let uses_seq = !auto_insert_counts.is_empty();
     for (tname, count) in &auto_insert_counts {
         if let Some(ts) = tables_by_name.get(tname) {
             let start = *seq_init.get(tname).unwrap_or(&1);
-            // Reserve enough sequence IDs for all actors (at least actors.len() + count)
+            let pk_is_text = ts
+                .cols
+                .iter()
+                .find(|(c, _)| c == &ts.pk_col)
+                .map(|(_, t)| *t == ColType::Text)
+                .unwrap_or(false);
             let slots = (*count).max(input.actors.len() as i64);
             for offset in 0..slots {
                 let pk_i = start + offset;
                 let rk = format!("{}:{}", tname, pk_i);
                 if !initial_row_map.contains_key(&rk) {
                     let mut placeholder = BTreeMap::new();
-                    placeholder.insert(ts.pk_col.clone(), Val::Int(pk_i));
+                    if pk_is_text {
+                        placeholder.insert(ts.pk_col.clone(), Val::Str("__uuid__".into()));
+                    } else {
+                        placeholder.insert(ts.pk_col.clone(), Val::Int(pk_i));
+                    }
                     row_keys_by_table
                         .entry(tname.clone())
                         .or_default()
@@ -404,6 +442,7 @@ pub fn generate_model(input: &ModelInput, tree: &ProgramTree) -> GeneratedModel 
             SqlOp::Select {
                 table,
                 cols,
+                extras,
                 pred,
                 agg,
                 limit,
@@ -418,6 +457,16 @@ pub fn generate_model(input: &ModelInput, tree: &ProgramTree) -> GeneratedModel 
                     n.id,
                     tla_pred(pred, "r")
                 ));
+                for (eidx, ex) in extras.iter().enumerate() {
+                    if let SelectExtra::SubqueryCount { pred: sp, .. } = ex {
+                        out.push_str(&format!(
+                            "SubPred_{}_{}(sr) == sr.exists /\\ ({})\n",
+                            n.id,
+                            eidx,
+                            tla_pred(sp, "sr")
+                        ));
+                    }
+                }
                 let proj_cols: Vec<String> = if cols.len() == 1 && cols[0] == "*" {
                     ts.cols.iter().map(|(c, _)| c.clone()).collect()
                 } else {
@@ -442,19 +491,79 @@ pub fn generate_model(input: &ModelInput, tree: &ProgramTree) -> GeneratedModel 
                                 n.id, table, n.id, n.id, table
                             ));
                         }
+                        Agg::CoalesceSum(def_i) => {
+                            let c = agg_col.as_deref().unwrap_or("value");
+                            out.push_str(&format!(
+                                "RECURSIVE SelSum_{}(_, _, _)\nSelSum_{}(seq, view, skip) == IF Len(seq) = 0 THEN 0 ELSE (IF seq[1] \\notin skip /\\ Pred_{}(view[seq[1]]) THEN view[seq[1]].{} ELSE 0) + SelSum_{}(SubSeq(seq, 2, Len(seq)), view, skip)\n",
+                                n.id, n.id, n.id, c, n.id
+                            ));
+                            out.push_str(&format!(
+                                "FmtSel_{}(view, skip) == IF {{rk \\in TableSet_{} : rk \\notin skip /\\ Pred_{}(view[rk])}} = {{}} THEN \"rows:{}\" ELSE \"rows:\" \\o ToString(SelSum_{}(TableSeq_{}, view, skip))\n",
+                                n.id, table, n.id, def_i, n.id, table
+                            ));
+                        }
                     }
                 } else {
                     let col_types: BTreeMap<&str, ColType> =
                         ts.cols.iter().map(|(c, t)| (c.as_str(), *t)).collect();
-                    let row_fmt = proj_cols
-                        .iter()
-                        .map(|c| match col_types.get(c.as_str()).copied().unwrap_or(ColType::Text) {
-                            ColType::Text | ColType::Timestamp => format!("(IF r.{} = \"__NULL__\" THEN \"NULL\" ELSE r.{})", c, c),
-                            ColType::Int => format!("ToString(r.{})", c),
-                            ColType::Bool => format!("(IF r.{} THEN \"t\" ELSE \"f\")", c),
-                        })
-                        .collect::<Vec<_>>()
-                        .join(" \\o \",\" \\o ");
+                    let fmt_col = |c: &str| match col_types.get(c).copied().unwrap_or(ColType::Text) {
+                        ColType::Text | ColType::Timestamp => format!("(IF r.{} = \"__NULL__\" THEN \"NULL\" ELSE r.{})", c, c),
+                        ColType::Int => format!("ToString(r.{})", c),
+                        ColType::Bool => format!("(IF r.{} THEN \"t\" ELSE \"f\")", c),
+                    };
+                    let mut fmt_parts: Vec<String> = Vec::new();
+                    let total_items = proj_cols.len() + extras.len();
+                    let mut col_idx = 0;
+                    for pos in 0..total_items {
+                        if let Some((eidx, ex)) = extras.iter().enumerate().find(|(_, e)| match e {
+                            SelectExtra::SubqueryCount { pos: p, .. }
+                            | SelectExtra::JoinCount { pos: p, .. }
+                            | SelectExtra::CaseWhen { pos: p, .. } => *p == pos,
+                        }) {
+                            match ex {
+                                SelectExtra::SubqueryCount { table: st, .. } => {
+                                    fmt_parts.push(format!(
+                                        "ToString(Cardinality({{srk \\in TableSet_{} : SubPred_{}_{}(view[srk])}}))",
+                                        st, n.id, eidx
+                                    ));
+                                }
+                                SelectExtra::JoinCount {
+                                    right_table: rt,
+                                    left_col: lc,
+                                    right_col: rc,
+                                    ..
+                                } => {
+                                    fmt_parts.push(format!(
+                                        "ToString(Cardinality({{srk \\in TableSet_{} : view[srk].exists /\\ view[srk].{} = r.{}}}))",
+                                        rt, rc, lc
+                                    ));
+                                }
+                                SelectExtra::CaseWhen {
+                                    pred: cp,
+                                    then_val,
+                                    else_val,
+                                    ..
+                                } => {
+                                    let fmt_v = |v: &Val| match v {
+                                        Val::Int(i) => tla_str(&i.to_string()),
+                                        Val::Bool(b) => tla_str(if *b { "t" } else { "f" }),
+                                        Val::Str(s) => tla_str(s),
+                                        Val::Null => tla_str("NULL"),
+                                    };
+                                    fmt_parts.push(format!(
+                                        "(IF {} THEN {} ELSE {})",
+                                        tla_pred(cp, "r"),
+                                        fmt_v(then_val),
+                                        fmt_v(else_val)
+                                    ));
+                                }
+                            }
+                        } else if let Some(c) = proj_cols.get(col_idx) {
+                            fmt_parts.push(fmt_col(c));
+                            col_idx += 1;
+                        }
+                    }
+                    let row_fmt = fmt_parts.join(" \\o \",\" \\o ");
                     out.push_str(&format!(
                         "RECURSIVE SelKeys_{}(_, _, _)\nSelKeys_{}(seq, view, skip) == IF Len(seq) = 0 THEN <<>> ELSE LET rk == seq[1] rest == SelKeys_{}(SubSeq(seq, 2, Len(seq)), view, skip) IN IF rk \\notin skip /\\ Pred_{}(view[rk]) THEN <<rk>> \\o rest ELSE rest\n",
                         n.id, n.id, n.id, n.id
@@ -480,12 +589,18 @@ pub fn generate_model(input: &ModelInput, tree: &ProgramTree) -> GeneratedModel 
                     ));
                 }
             }
-            SqlOp::Update { table, sets, pred, returning } => {
+            SqlOp::Update { table, sets, pred, returning, from_limit, .. } => {
                 out.push_str(&format!(
                     "Pred_{}(r) == r.exists /\\ ({})\n",
                     n.id,
                     tla_pred(pred, "r")
                 ));
+                if *from_limit == Some(1) {
+                    out.push_str(&format!(
+                        "RECURSIVE UpdFirst_{}(_, _, _)\nUpdFirst_{}(seq, view, skip) == IF Len(seq) = 0 THEN {{}} ELSE IF seq[1] \\notin skip /\\ Pred_{}(view[seq[1]]) THEN {{seq[1]}} ELSE UpdFirst_{}(SubSeq(seq, 2, Len(seq)), view, skip)\n",
+                        n.id, n.id, n.id, n.id
+                    ));
+                }
                 let mut excepts = Vec::new();
                 for (col, expr) in sets {
                     excepts.push(format!("!.{} = {}", col, tla_expr_ir(expr, "r")));
@@ -563,36 +678,48 @@ pub fn generate_model(input: &ModelInput, tree: &ProgramTree) -> GeneratedModel 
                 table,
                 cols,
                 values,
+                extra_rows,
                 on_conflict,
                 returning,
             } => {
                 if let Some(ts) = tables_by_name.get(table) {
-                    let mut row_vals = BTreeMap::new();
-                    for (i, c) in cols.iter().enumerate() {
-                        if let Some(v) = values.get(i) {
-                            row_vals.insert(c.clone(), v.clone());
-                        }
-                    }
-                    if cols.is_empty() {
-                        for (i, (cname, _)) in ts.cols.iter().enumerate() {
-                            if let Some(v) = values.get(i) {
-                                row_vals.insert(cname.clone(), v.clone());
+                    for (ridx, vals) in std::iter::once(values).chain(extra_rows.iter()).enumerate() {
+                        let mut row_vals = BTreeMap::new();
+                        for (i, c) in cols.iter().enumerate() {
+                            if let Some(v) = vals.get(i) {
+                                row_vals.insert(c.clone(), v.clone());
                             }
                         }
+                        if cols.is_empty() {
+                            for (i, (cname, _)) in ts.cols.iter().enumerate() {
+                                if let Some(v) = vals.get(i) {
+                                    row_vals.insert(cname.clone(), v.clone());
+                                }
+                            }
+                        }
+                        let mut fields = vec!["exists |-> TRUE".into(), "ver |-> 0".into()];
+                        for (cname, cty) in &ts.cols {
+                            let v = row_vals
+                                .get(cname)
+                                .map(tla_val)
+                                .unwrap_or_else(|| default_val(*cty));
+                            fields.push(format!("{} |-> {}", cname, v));
+                        }
+                        if ridx == 0 {
+                            out.push_str(&format!(
+                                "InsRow_{} == [{}]\n",
+                                n.id,
+                                fields.join(", ")
+                            ));
+                        } else {
+                            out.push_str(&format!(
+                                "InsRow_{}_{} == [{}]\n",
+                                n.id,
+                                ridx,
+                                fields.join(", ")
+                            ));
+                        }
                     }
-                    let mut fields = vec!["exists |-> TRUE".into(), "ver |-> 0".into()];
-                    for (cname, cty) in &ts.cols {
-                        let v = row_vals
-                            .get(cname)
-                            .map(tla_val)
-                            .unwrap_or_else(|| default_val(*cty));
-                        fields.push(format!("{} |-> {}", cname, v));
-                    }
-                    out.push_str(&format!(
-                        "InsRow_{} == [{}]\n",
-                        n.id,
-                        fields.join(", ")
-                    ));
                     if let ConflictAction::DoUpdate(sets) = on_conflict {
                         let mut excepts = Vec::new();
                         for (col, expr) in sets {
@@ -626,6 +753,55 @@ pub fn generate_model(input: &ModelInput, tree: &ProgramTree) -> GeneratedModel 
                             n.id, row_fmt
                         ));
                     }
+                }
+            }
+            SqlOp::CteUpdateInsert {
+                sets,
+                pred,
+                insert_table,
+                insert_cols,
+                insert_values,
+                insert_from_cols,
+                ..
+            } => {
+                out.push_str(&format!(
+                    "Pred_{}(r) == r.exists /\\ ({})\n",
+                    n.id,
+                    tla_pred(pred, "r")
+                ));
+                let mut excepts = Vec::new();
+                for (col, expr) in sets {
+                    excepts.push(format!("!.{} = {}", col, tla_expr_ir(expr, "r")));
+                }
+                out.push_str(&format!(
+                    "ApplyUpd_{}(r) == [r EXCEPT {}]\n",
+                    n.id,
+                    excepts.join(", ")
+                ));
+                if let Some(its) = tables_by_name.get(insert_table) {
+                    let from_map: BTreeMap<usize, &str> = insert_from_cols
+                        .iter()
+                        .map(|(i, c)| (*i, c.as_str()))
+                        .collect();
+                    let mut fields = vec!["exists |-> TRUE".into(), "ver |-> 0".into()];
+                    for (cname, cty) in &its.cols {
+                        if let Some(pos) = insert_cols.iter().position(|c| c == cname) {
+                            if let Some(&src_col) = from_map.get(&pos) {
+                                fields.push(format!("{} |-> u.{}", cname, src_col));
+                            } else if let Some(v) = insert_values.get(pos) {
+                                fields.push(format!("{} |-> {}", cname, tla_val(v)));
+                            } else {
+                                fields.push(format!("{} |-> {}", cname, default_val(*cty)));
+                            }
+                        } else {
+                            fields.push(format!("{} |-> {}", cname, default_val(*cty)));
+                        }
+                    }
+                    out.push_str(&format!(
+                        "CteInsRow_{}(u) == [{}]\n",
+                        n.id,
+                        fields.join(", ")
+                    ));
                 }
             }
             _ => {}
@@ -1012,7 +1188,7 @@ pub fn generate_model(input: &ModelInput, tree: &ProgramTree) -> GeneratedModel 
                     }
                 }
             }
-            SqlOp::Update { table, returning, .. } => {
+            SqlOp::Update { table, returning, from_limit, skip_locked, .. } => {
                 let ser_upd = if uses_ser {
                     "LET newEdges == rwEdges \\cup RwOnWrite(p, t, matched, newBuf) IN IF t.iso = \"ser\" /\\ SsiWriteConflict(p, newEdges) THEN Go(p, \"err:40001\", AbortTx(t)) /\\ DbSame /\\ UNCHANGED <<effects, readRows, readPreds, wroteRows, rwEdges>> ELSE "
                 } else {
@@ -1028,6 +1204,44 @@ pub fn generate_model(input: &ModelInput, tree: &ProgramTree) -> GeneratedModel 
                 } else {
                     "\"n\" \\o ToString(Cardinality(matched))".to_string()
                 };
+                if *from_limit == Some(1) {
+                    if *skip_locked {
+                        b.push_str(&format!(
+                            "LET t == T0(p) IN IF t.aborted THEN Go(p, \"err:25P02\", t) /\\ DbSame /\\ UNCHANGED effects{}{} ELSE \
+                             LET vL == LatestView(t) skip == {{rk \\in TableSet_{} : ~FreeX(p, rk)}} \
+                                 matched == UpdFirst_{}(TableSeq_{}, vL, skip) \
+                                 newBuf == [rk \\in RowKeys |-> IF rk \\in matched THEN ApplyUpd_{}(vL[rk]) ELSE t.buf[rk]] \
+                                 t2 == [t EXCEPT !.dirty = t.dirty \\cup matched, !.buf = newBuf] IN \
+                             {}IF t.in THEN \
+                               Go(p, {}, t2) /\\ xlock' = [rk \\in RowKeys |-> IF rk \\in matched THEN p ELSE xlock[rk]] /\\ UNCHANGED <<db, clock, slock, illegal, effects>>{}{} \
+                             ELSE \
+                               Go(p, {}, NoTx) /\\ CommitDb(p, t2) /\\ UNCHANGED effects{}{})",
+                            ser_unch, sp_unch, table, n.id, table, n.id, ser_upd, obs_expr, ser_post, sp_unch, obs_expr, ser_post, sp_unch
+                        ));
+                    } else {
+                        // Exact PG READ COMMITTED EvalPlanQual for UPDATE ... FROM (SELECT ... LIMIT 1) without SKIP LOCKED:
+                        // subquery picks first matching row from snapshot; if locked, waits on that exact row, then overwrites it!
+                        b.push_str(&format!(
+                            "LET t == T0(p) IN IF t.aborted THEN Go(p, \"err:25P02\", t) /\\ DbSame /\\ UNCHANGED effects{}{} ELSE \
+                             IF t.wait = {{}} /\\ (\\E rk \\in UpdFirst_{}(TableSeq_{}, View(t), {{}}) : ~FreeX(p, rk)) THEN \
+                               (LET w == UpdFirst_{}(TableSeq_{}, View(t), {{}}) IN \
+                                pc' = pc /\\ lastObs' = lastObs /\\ tx' = [tx EXCEPT ![p] = [t EXCEPT !.wait = w]] /\\ who' = \"WAIT:\" \\o p /\\ UNCHANGED crashed /\\ DbSame /\\ UNCHANGED effects{}{}) \
+                             ELSE \
+                               (LET matched == IF t.wait /= {{}} THEN t.wait ELSE UpdFirst_{}(TableSeq_{}, View(t), {{}}) \
+                                    vL == LatestView(t) \
+                                    newBuf == [rk \\in RowKeys |-> IF rk \\in matched THEN ApplyUpd_{}(vL[rk]) ELSE t.buf[rk]] \
+                                    t2 == [t EXCEPT !.wait = {{}}, !.dirty = t.dirty \\cup matched, !.buf = newBuf] IN \
+                                (\\A rk \\in matched : FreeX(p, rk)) /\\ \
+                                {}IF t.in THEN \
+                                  pc' = [pc EXCEPT ![p] = NextNode(pc[p], {})] /\\ lastObs' = [lastObs EXCEPT ![p] = {}] /\\ tx' = [tx EXCEPT ![p] = t2] /\\ who' = (IF t.wait /= {{}} THEN \"RESUME:\" \\o p ELSE p) /\\ UNCHANGED crashed /\\ xlock' = [rk \\in RowKeys |-> IF rk \\in matched THEN p ELSE xlock[rk]] /\\ UNCHANGED <<db, clock, slock, illegal, effects>>{}{} \
+                                ELSE \
+                                  pc' = [pc EXCEPT ![p] = NextNode(pc[p], {})] /\\ lastObs' = [lastObs EXCEPT ![p] = {}] /\\ tx' = [tx EXCEPT ![p] = NoTx] /\\ who' = (IF t.wait /= {{}} THEN \"RESUME:\" \\o p ELSE p) /\\ UNCHANGED crashed /\\ CommitDb(p, t2) /\\ UNCHANGED effects{}{}))",
+                            ser_unch, sp_unch, n.id, table, n.id, table, ser_unch, sp_unch, n.id, table, n.id, ser_upd, obs_expr, obs_expr, ser_post, sp_unch, obs_expr, obs_expr, ser_post, sp_unch
+                        ));
+                    }
+                    branches.push(b);
+                    continue;
+                }
                 let dl_prefix = if input.detect_deadlocks {
                     format!(
                         "IF t.wait = {{}} /\\ (\\E rk \\in {{rk \\in TableSet_{} : Pred_{}(LatestView(t)[rk])}} : ~FreeX(p, rk)) THEN \
@@ -1134,6 +1348,7 @@ pub fn generate_model(input: &ModelInput, tree: &ProgramTree) -> GeneratedModel 
                 table,
                 cols,
                 values,
+                extra_rows,
                 on_conflict,
                 returning,
             } => {
@@ -1151,33 +1366,96 @@ pub fn generate_model(input: &ModelInput, tree: &ProgramTree) -> GeneratedModel 
                             }
                         }
                     }
-                    let has_explicit_pk = row_vals.contains_key(&ts.pk_col);
+                    let is_uuid_pk = matches!(row_vals.get(&ts.pk_col), Some(Val::Str(s)) if s == "__uuid__");
+                    let has_explicit_pk = row_vals.contains_key(&ts.pk_col) && !is_uuid_pk;
                     if !has_explicit_pk {
                         let t_str = tla_str(table);
-                        let ins_obs = if !returning.is_empty() {
-                            format!("FmtInsRet_{}(insRow)", n.id)
+                        let n_rows = 1 + extra_rows.len();
+                        let ins_obs = if !returning.is_empty() && n_rows == 1 {
+                            format!("FmtInsRet_{}(insRow0)", n.id)
                         } else {
-                            "\"n1\"".to_string()
+                            format!("\"n{}\"", n_rows)
                         };
+                        let mut let_parts = Vec::new();
+                        let mut rk_names = Vec::new();
+                        let mut buf_updates = Vec::new();
+                        let mut xlock_updates = Vec::new();
+                        for ridx in 0..n_rows {
+                            let row_def = if ridx == 0 {
+                                format!("InsRow_{}", n.id)
+                            } else {
+                                format!("InsRow_{}_{}", n.id, ridx)
+                            };
+                            let pk_expr = if ridx == 0 {
+                                "pk".to_string()
+                            } else {
+                                format!("(pk + {})", ridx)
+                            };
+                            let rk_var = format!("rk{}", ridx);
+                            let row_var = format!("insRow{}", ridx);
+                            let_parts.push(format!(
+                                "{} == {} \\o \":\" \\o ToString({})",
+                                rk_var, t_str, pk_expr
+                            ));
+                            if is_uuid_pk {
+                                let_parts.push(format!("{} == {}", row_var, row_def));
+                            } else {
+                                let_parts.push(format!(
+                                    "{} == [{} EXCEPT !.{} = {}]",
+                                    row_var, row_def, ts.pk_col, pk_expr
+                                ));
+                            }
+                            rk_names.push(rk_var.clone());
+                            buf_updates.push(format!("![{}] = {}", rk_var, row_var));
+                            xlock_updates.push(format!("![{}] = p", rk_var));
+                        }
+                        let rks_set = format!("{{{}}}", rk_names.join(", "));
+                        let guards = rk_names
+                            .iter()
+                            .map(|rk| format!("{} \\in RowKeys /\\ FreeX(p, {})", rk, rk))
+                            .collect::<Vec<_>>()
+                            .join(" /\\ ");
                         let ser_post = if uses_ser {
-                            " /\\ wroteRows' = [wroteRows EXCEPT ![p] = @ \\cup {rk}] /\\ rwEdges' = rwEdges \\cup RwOnWrite(p, t, {rk}, newBuf) /\\ UNCHANGED <<readRows, readPreds>>"
+                            format!(
+                                " /\\ wroteRows' = [wroteRows EXCEPT ![p] = @ \\cup {}] /\\ rwEdges' = rwEdges \\cup RwOnWrite(p, t, {}, newBuf) /\\ UNCHANGED <<readRows, readPreds>>",
+                                rks_set, rks_set
+                            )
                         } else {
-                            ""
+                            String::new()
                         };
                         let ser_ins_check = if uses_ser {
-                            "LET newEdges == rwEdges \\cup RwOnWrite(p, t, {rk}, newBuf) IN IF t.iso = \"ser\" /\\ SsiWriteConflict(p, newEdges) THEN Go(p, \"err:40001\", AbortTx(t)) /\\ DbSame /\\ UNCHANGED <<effects, readRows, readPreds, wroteRows, rwEdges>> ELSE "
+                            format!(
+                                "LET newEdges == rwEdges \\cup RwOnWrite(p, t, {}, newBuf) IN IF t.iso = \"ser\" /\\ SsiWriteConflict(p, newEdges) THEN Go(p, \"err:40001\", AbortTx(t)) /\\ DbSame /\\ UNCHANGED <<effects, readRows, readPreds, wroteRows, rwEdges>> ELSE ",
+                                rks_set
+                            )
                         } else {
-                            ""
+                            String::new()
                         };
-                        let seq_step = format!(" /\\ seq' = [seq EXCEPT !.{} = pk + 1]", table);
+                        let seq_step = format!(" /\\ seq' = [seq EXCEPT !.{} = pk + {}]", table, n_rows);
                         b.push_str(&format!(
                             "LET t == T0(p) IN IF t.aborted THEN Go(p, \"err:25P02\", t) /\\ DbSame /\\ UNCHANGED effects{}{} ELSE \
-                             LET pk == seq.{} rk == {} \\o \":\" \\o ToString(pk) insRow == [InsRow_{} EXCEPT !.{} = pk] IN \
-                             rk \\in RowKeys /\\ FreeX(p, rk) /\\ \
-                             LET newBuf == [t.buf EXCEPT ![rk] = insRow] t2 == [t EXCEPT !.dirty = t.dirty \\cup {{rk}}, !.buf = newBuf] IN \
-                             {}IF t.in THEN Go(p, {}, t2) /\\ xlock' = [xlock EXCEPT ![rk] = p] /\\ UNCHANGED <<db, clock, slock, illegal, effects>>{}{}{} \
+                             LET pk == seq.{} {} IN \
+                             {} /\\ \
+                             LET newBuf == [t.buf EXCEPT {}] t2 == [t EXCEPT !.dirty = t.dirty \\cup {}, !.buf = newBuf] IN \
+                             {}IF t.in THEN Go(p, {}, t2) /\\ xlock' = [xlock EXCEPT {}] /\\ UNCHANGED <<db, clock, slock, illegal, effects>>{}{}{} \
                              ELSE Go(p, {}, NoTx) /\\ CommitDb(p, t2) /\\ UNCHANGED effects{}{}{})",
-                            ser_unch, sp_unch, table, t_str, n.id, ts.pk_col, ser_ins_check, ins_obs, ser_post, sp_only_unch, seq_step, ins_obs, ser_post, sp_only_unch, seq_step
+                            ser_unch,
+                            sp_unch,
+                            table,
+                            let_parts.join(" "),
+                            guards,
+                            buf_updates.join(", "),
+                            rks_set,
+                            ser_ins_check,
+                            ins_obs,
+                            xlock_updates.join(", "),
+                            ser_post,
+                            sp_only_unch,
+                            seq_step,
+                            ins_obs,
+                            ser_post,
+                            sp_only_unch,
+                            seq_step
                         ));
                         branches.push(b);
                         continue;
@@ -1249,6 +1527,64 @@ pub fn generate_model(input: &ModelInput, tree: &ProgramTree) -> GeneratedModel 
                 } else {
                     b.push_str(&format!(
                         "Go(p, \"n1\", tx[p]) /\\ DbSame /\\ UNCHANGED effects{}{})",
+                        ser_unch, sp_unch
+                    ));
+                }
+            }
+            SqlOp::CteUpdateInsert {
+                update_table,
+                insert_table,
+                ..
+            } => {
+                if let Some(its) = tables_by_name.get(insert_table) {
+                    let it_str = tla_str(insert_table);
+                    let seq_step = format!(" /\\ seq' = [seq EXCEPT !.{} = pk + 1]", insert_table);
+                    b.push_str(&format!(
+                        "LET t == T0(p) IN IF t.aborted THEN Go(p, \"err:25P02\", t) /\\ DbSame /\\ UNCHANGED effects{}{} ELSE \
+                         LET v0 == View(t) cand0 == {{rk \\in TableSet_{} : Pred_{}(v0[rk])}} \
+                             vL == LatestView(t) candL == {{rk \\in TableSet_{} : Pred_{}(vL[rk])}} \
+                             waitSet == IF Snapshotting(t) THEN cand0 ELSE candL IN \
+                         (\\A rk \\in waitSet : FreeX(p, rk)) /\\ \
+                         IF Snapshotting(t) /\\ (\\E rk \\in cand0 : rk \\notin t.dirty /\\ db[rk].ver > t.snapClock) \
+                           THEN Go(p, \"err:40001\", AbortTx(t)) /\\ DbSame /\\ UNCHANGED effects{}{} \
+                         ELSE LET matched == IF Snapshotting(t) THEN cand0 ELSE candL \
+                                  base == IF Snapshotting(t) THEN v0 ELSE vL IN \
+                              IF matched = {{}} THEN Go(p, \"n0\", t) /\\ DbSame /\\ UNCHANGED effects{}{} \
+                              ELSE LET uRk == CHOOSE rk \\in matched : TRUE \
+                                       uRow == ApplyUpd_{}(base[uRk]) \
+                                       pk == seq.{} \
+                                       iRk == {} \\o \":\" \\o ToString(pk) \
+                                       iRow == [CteInsRow_{}(uRow) EXCEPT !.{} = pk] IN \
+                                   iRk \\in RowKeys /\\ FreeX(p, iRk) /\\ \
+                                   LET newBuf == [t.buf EXCEPT ![uRk] = uRow, ![iRk] = iRow] \
+                                       t2 == [t EXCEPT !.dirty = t.dirty \\cup {{uRk, iRk}}, !.buf = newBuf] IN \
+                                   IF t.in THEN Go(p, \"n1\", t2) /\\ xlock' = [xlock EXCEPT ![uRk] = p, ![iRk] = p] /\\ UNCHANGED <<db, clock, slock, illegal, effects>>{}{}{} \
+                                   ELSE Go(p, \"n1\", NoTx) /\\ CommitDb(p, t2) /\\ UNCHANGED effects{}{}{})",
+                        ser_unch,
+                        sp_unch,
+                        update_table,
+                        n.id,
+                        update_table,
+                        n.id,
+                        ser_unch,
+                        sp_unch,
+                        ser_unch,
+                        sp_unch,
+                        n.id,
+                        insert_table,
+                        it_str,
+                        n.id,
+                        its.pk_col,
+                        ser_unch,
+                        sp_only_unch,
+                        seq_step,
+                        ser_unch,
+                        sp_only_unch,
+                        seq_step
+                    ));
+                } else {
+                    b.push_str(&format!(
+                        "Go(p, \"n0\", tx[p]) /\\ DbSame /\\ UNCHANGED effects{}{})",
                         ser_unch, sp_unch
                     ));
                 }
@@ -1371,6 +1707,106 @@ pub fn generate_model(input: &ModelInput, tree: &ProgramTree) -> GeneratedModel 
             "NoDeadlock == ~(\\E p, q \\in Procs : p # q /\\ (\\E rk \\in tx[p].wait : xlock[rk] = q) /\\ (\\E rk2 \\in tx[q].wait : xlock[rk2] = p))\n",
         );
         inv_names.push("NoDeadlock".to_string());
+    }
+
+    if !input.serial_baselines.is_empty() {
+        let done_ids: Vec<String> = tree
+            .nodes
+            .iter()
+            .filter(|n| matches!(n.op, SqlOp::Disconnect))
+            .map(|n| n.id.to_string())
+            .collect();
+        out.push_str(&format!("DoneNodes == {{{}}}\n", done_ids.join(", ")));
+
+        let mut committed_done_ids: Vec<String> = Vec::new();
+        for n in &tree.nodes {
+            if matches!(n.op, SqlOp::Commit) {
+                for (obs, &child_id) in &n.kids {
+                    if obs == "ok" {
+                        if let Some(child) = tree.nodes.get(child_id) {
+                            if matches!(child.op, SqlOp::Disconnect) {
+                                committed_done_ids.push(child_id.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out.push_str(&format!(
+            "CommittedDoneNodes == {{{}}}\n",
+            committed_done_ids.join(", ")
+        ));
+
+        let mut baseline_exprs: Vec<String> = Vec::new();
+        for baseline in &input.serial_baselines {
+            let mut table_conj: Vec<String> = Vec::new();
+            for ts in &input.tables {
+                let rows = baseline.db.get(&ts.name).map(|v| v.as_slice()).unwrap_or(&[]);
+                let omit_pk = auto_insert_counts.contains_key(&ts.name)
+                    || rows.iter().any(|r| {
+                        matches!(r.get(&ts.pk_col), Some(Val::Str(s)) if s == "__uuid__")
+                    });
+                table_conj.push(format!(
+                    "Cardinality({{rk \\in TableSet_{} : db[rk].exists}}) = {}",
+                    ts.name,
+                    rows.len()
+                ));
+                let mut mults: BTreeMap<Vec<(String, Val)>, usize> = BTreeMap::new();
+                for r in rows {
+                    let mut sig = Vec::new();
+                    for (cname, _) in &ts.cols {
+                        if omit_pk && cname == &ts.pk_col {
+                            continue;
+                        }
+                        if let Some(v) = r.get(cname) {
+                            sig.push((cname.clone(), v.clone()));
+                        }
+                    }
+                    *mults.entry(sig).or_insert(0) += 1;
+                }
+                for (sig, cnt) in mults {
+                    if sig.is_empty() {
+                        continue;
+                    }
+                    let conds = sig
+                        .iter()
+                        .map(|(c, v)| format!("db[rk].{} = {}", c, tla_val(v)))
+                        .collect::<Vec<_>>()
+                        .join(" /\\ ");
+                    table_conj.push(format!(
+                        "Cardinality({{rk \\in TableSet_{} : db[rk].exists /\\ {}}}) = {}",
+                        ts.name, conds, cnt
+                    ));
+                }
+            }
+            if !committed_done_ids.is_empty() {
+                for (actor, &did_commit) in &baseline.committed {
+                    if did_commit {
+                        table_conj.push(format!("(pc[{}] \\in CommittedDoneNodes)", tla_str(actor)));
+                    } else {
+                        table_conj.push(format!("(pc[{}] \\notin CommittedDoneNodes)", tla_str(actor)));
+                    }
+                }
+            }
+            let expr = if table_conj.is_empty() {
+                "TRUE".to_string()
+            } else {
+                format!("({})", table_conj.join(" /\\ "))
+            };
+            if !baseline_exprs.contains(&expr) {
+                baseline_exprs.push(expr);
+            }
+        }
+        let disj = if baseline_exprs.is_empty() {
+            "TRUE".to_string()
+        } else {
+            baseline_exprs.join(" \\/ ")
+        };
+        out.push_str(&format!(
+            "Serializability == (\\A p \\in Procs : pc[p] \\in DoneNodes) => ({})\n",
+            disj
+        ));
+        inv_names.push("Serializability".to_string());
     }
 
     out.push_str("====\n");

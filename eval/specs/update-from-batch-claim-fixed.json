@@ -1,0 +1,30 @@
+{
+  "name": "update-from-batch-claim-fixed",
+  "app_cmd": [
+    "env",
+    "NODE_PATH=/tmp/eval-node-deps/node_modules",
+    "node",
+    "eval/apps/node_eval_server.cjs"
+  ],
+  "app_port": 19209,
+  "health_path": "/health",
+  "setup_sql": "DROP TABLE IF EXISTS batch_tasks;CREATE TABLE batch_tasks (id INT PRIMARY KEY, status TEXT NOT NULL, worker TEXT);INSERT INTO batch_tasks VALUES (1, 'queued', NULL), (2, 'queued', NULL);",
+  "tables": [
+    "batch_tasks"
+  ],
+  "invariants": [],
+  "requests": [
+    {
+      "actor": "conn1",
+      "method": "POST",
+      "path": "/fixed/update-from-batch-claim",
+      "body": "{\"worker\": \"w1\"}"
+    },
+    {
+      "actor": "conn2",
+      "method": "POST",
+      "path": "/fixed/update-from-batch-claim",
+      "body": "{\"worker\": \"w2\"}"
+    }
+  ]
+}

@@ -1,0 +1,31 @@
+{
+  "name": "multirow-order-items-fixed",
+  "app_cmd": [
+    "env",
+    "NODE_PATH=/tmp/eval-node-deps/node_modules",
+    "node",
+    "eval/apps/node_eval_server.cjs"
+  ],
+  "app_port": 19207,
+  "health_path": "/health",
+  "setup_sql": "DROP TABLE IF EXISTS order_lines, products;CREATE TABLE products (id INT PRIMARY KEY, stock INT NOT NULL);CREATE TABLE order_lines (id SERIAL PRIMARY KEY, product_id INT NOT NULL, buyer TEXT NOT NULL, qty INT NOT NULL);INSERT INTO products VALUES (1, 2);",
+  "tables": [
+    "products",
+    "order_lines"
+  ],
+  "invariants": [],
+  "requests": [
+    {
+      "actor": "conn1",
+      "method": "POST",
+      "path": "/fixed/multirow-order-items",
+      "body": "{\"product_id\": 1, \"buyer\": \"alice\"}"
+    },
+    {
+      "actor": "conn2",
+      "method": "POST",
+      "path": "/fixed/multirow-order-items",
+      "body": "{\"product_id\": 1, \"buyer\": \"bob\"}"
+    }
+  ]
+}

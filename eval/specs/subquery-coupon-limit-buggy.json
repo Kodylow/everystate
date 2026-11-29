@@ -1,0 +1,31 @@
+{
+  "name": "subquery-coupon-limit-buggy",
+  "app_cmd": [
+    "env",
+    "NODE_PATH=/tmp/eval-node-deps/node_modules",
+    "node",
+    "eval/apps/node_eval_server.cjs"
+  ],
+  "app_port": 19108,
+  "health_path": "/health",
+  "setup_sql": "DROP TABLE IF EXISTS coupon_uses, promo_codes;CREATE TABLE promo_codes (code TEXT PRIMARY KEY, max_uses INT NOT NULL);CREATE TABLE coupon_uses (id SERIAL PRIMARY KEY, code TEXT NOT NULL, user_name TEXT NOT NULL);INSERT INTO promo_codes VALUES ('SAVE50', 1);",
+  "tables": [
+    "promo_codes",
+    "coupon_uses"
+  ],
+  "invariants": [],
+  "requests": [
+    {
+      "actor": "conn1",
+      "method": "POST",
+      "path": "/buggy/subquery-coupon-limit",
+      "body": "{\"code\": \"SAVE50\", \"user\": \"alice\"}"
+    },
+    {
+      "actor": "conn2",
+      "method": "POST",
+      "path": "/buggy/subquery-coupon-limit",
+      "body": "{\"code\": \"SAVE50\", \"user\": \"bob\"}"
+    }
+  ]
+}

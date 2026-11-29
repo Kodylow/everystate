@@ -1,0 +1,30 @@
+{
+  "name": "case-when-tier-upgrade-buggy",
+  "app_cmd": [
+    "env",
+    "NODE_PATH=/tmp/eval-node-deps/node_modules",
+    "node",
+    "eval/apps/node_eval_server.cjs"
+  ],
+  "app_port": 19105,
+  "health_path": "/health",
+  "setup_sql": "DROP TABLE IF EXISTS billing_accounts;CREATE TABLE billing_accounts (id INT PRIMARY KEY, credits INT NOT NULL, tier TEXT NOT NULL);INSERT INTO billing_accounts VALUES (1, 80, 'free');",
+  "tables": [
+    "billing_accounts"
+  ],
+  "invariants": [],
+  "requests": [
+    {
+      "actor": "conn1",
+      "method": "POST",
+      "path": "/buggy/case-when-tier-upgrade",
+      "body": "{\"account_id\": 1}"
+    },
+    {
+      "actor": "conn2",
+      "method": "POST",
+      "path": "/buggy/case-when-tier-upgrade",
+      "body": "{\"account_id\": 1}"
+    }
+  ]
+}

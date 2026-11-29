@@ -7,9 +7,11 @@
 
 use crate::cli::run_cli;
 use crate::host::Host;
-use crate::pg::model::{generate_model, ColType, InvariantSpec, ModelInput, TableSchema};
+use crate::pg::model::{
+    generate_model, ColType, InvariantSpec, ModelInput, SerialBaseline, TableSchema,
+};
 use crate::pg::proxy::{GateDecision, ProxyServer, StepRecord};
-use crate::pg::sql::Val;
+use crate::pg::sql::{SqlOp, Val};
 use crate::pg::tree::ProgramTree;
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -180,6 +182,153 @@ pub fn introspect_tables(
     Ok(out)
 }
 
+pub fn is_uuid_like(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 36
+        && b[8] == b'-'
+        && b[13] == b'-'
+        && b[18] == b'-'
+        && b[23] == b'-'
+        && b.iter()
+            .enumerate()
+            .all(|(i, &c)| matches!(i, 8 | 13 | 18 | 23) || c.is_ascii_hexdigit())
+}
+
+pub fn snapshot_canonical_db(
+    admin: &mut postgres::Client,
+    tables: &[TableSchema],
+) -> Result<BTreeMap<String, Vec<BTreeMap<String, Val>>>, String> {
+    let mut out = BTreeMap::new();
+    for ts in tables {
+        let select_list = ts
+            .cols
+            .iter()
+            .map(|(c, _)| format!("{}::text", c))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let data_rows = admin
+            .query(
+                &format!("SELECT {} FROM {} ORDER BY {}", select_list, ts.name, ts.pk_col),
+                &[],
+            )
+            .map_err(|e| format!("snapshot {}: {}", ts.name, e))?;
+        let mut rows = Vec::new();
+        for dr in data_rows {
+            let mut map = BTreeMap::new();
+            for (idx, (cname, cty)) in ts.cols.iter().enumerate() {
+                let raw: Option<String> = dr.get(idx);
+                let val = match (raw, cty) {
+                    (None, _) => Val::Null,
+                    (Some(s), ColType::Int) => Val::Int(s.parse().unwrap_or(0)),
+                    (Some(s), ColType::Bool) => Val::Bool(s == "t" || s == "true"),
+                    (Some(_), ColType::Timestamp) => Val::Str("__now__".into()),
+                    (Some(s), ColType::Text) => {
+                        if is_uuid_like(&s) {
+                            Val::Str("__uuid__".into())
+                        } else {
+                            Val::Str(s)
+                        }
+                    }
+                };
+                map.insert(cname.clone(), val);
+            }
+            rows.push(map);
+        }
+        out.insert(ts.name.clone(), rows);
+    }
+    Ok(out)
+}
+
+fn canonical_table_multiset(
+    rows: &[BTreeMap<String, Val>],
+    ts: &TableSchema,
+    omit_pk: bool,
+) -> BTreeMap<Vec<(String, Val)>, usize> {
+    let mut mults: BTreeMap<Vec<(String, Val)>, usize> = BTreeMap::new();
+    for r in rows {
+        let mut sig = Vec::new();
+        for (cname, _) in &ts.cols {
+            if omit_pk && cname == &ts.pk_col {
+                continue;
+            }
+            if let Some(v) = r.get(cname) {
+                sig.push((cname.clone(), v.clone()));
+            }
+        }
+        *mults.entry(sig).or_insert(0) += 1;
+    }
+    mults
+}
+
+pub fn compute_committed_actors(
+    steps: &HashMap<String, Vec<StepRecord>>,
+) -> BTreeMap<String, bool> {
+    let mut out = BTreeMap::new();
+    for (actor, st) in steps {
+        let did_commit = st.iter().any(|r| {
+            r.ops.iter().any(|o| matches!(o, SqlOp::Commit))
+                && r.obs == crate::pg::proxy::Obs::Ok
+        });
+        out.insert(actor.clone(), did_commit);
+    }
+    out
+}
+
+pub fn serial_baselines_match(
+    actual: &BTreeMap<String, Vec<BTreeMap<String, Val>>>,
+    actual_committed: &BTreeMap<String, bool>,
+    baselines: &[SerialBaseline],
+    tables: &[TableSchema],
+    seq_tables: &std::collections::HashSet<String>,
+) -> bool {
+    let any_committed_tracking = baselines
+        .iter()
+        .any(|b| b.committed.values().any(|&v| v));
+    baselines.iter().any(|base| {
+        if any_committed_tracking && !base.committed.is_empty() && actual_committed != &base.committed {
+            return false;
+        }
+        tables.iter().all(|ts| {
+            let a_rows = actual.get(&ts.name).map(|v| v.as_slice()).unwrap_or(&[]);
+            let b_rows = base.db.get(&ts.name).map(|v| v.as_slice()).unwrap_or(&[]);
+            if a_rows.len() != b_rows.len() {
+                return false;
+            }
+            let omit_pk = seq_tables.contains(&ts.name)
+                || b_rows.iter().any(|r| {
+                    matches!(r.get(&ts.pk_col), Some(Val::Str(s)) if s == "__uuid__")
+                });
+            canonical_table_multiset(a_rows, ts, omit_pk)
+                == canonical_table_multiset(b_rows, ts, omit_pk)
+        })
+    })
+}
+
+pub fn detect_seq_tables(admin: &mut postgres::Client, tables: &[TableSchema]) -> std::collections::HashSet<String> {
+    let mut out = std::collections::HashSet::new();
+    for ts in tables {
+        if let Ok(rows) = admin.query(
+            "SELECT column_default, is_identity FROM information_schema.columns \
+             WHERE table_schema = 'public' AND table_name = $1 AND column_name = $2",
+            &[&ts.name, &ts.pk_col],
+        ) {
+            if let Some(r) = rows.first() {
+                let def: Option<String> = r.get(0);
+                let ident: String = r.get(1);
+                if ident == "YES"
+                    || def
+                        .as_deref()
+                        .map(|d| d.contains("nextval(") || d.contains("gen_random_uuid("))
+                        .unwrap_or(false)
+                {
+                    out.insert(ts.name.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VerdictKind {
     Race,
@@ -203,6 +352,8 @@ pub struct OracleReport {
     pub checks: usize,
     pub distinct_states: u64,
     pub ms: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub serial_baselines: Vec<SerialBaseline>,
 }
 
 pub struct ExecOutcome {
@@ -210,6 +361,7 @@ pub struct ExecOutcome {
     pub log: Vec<StepRecord>,
     pub violations: Vec<String>,
     pub divergence: Option<String>,
+    pub final_db: BTreeMap<String, Vec<BTreeMap<String, Val>>>,
 }
 
 /// Callback interface for driving any workload (SQL clients OR unmodified HTTP apps) through the
@@ -223,6 +375,9 @@ pub trait Workload {
         false
     }
     fn detect_deadlocks(&self) -> bool {
+        false
+    }
+    fn auto_serializability(&self) -> bool {
         false
     }
     fn start_service(&self, _proxy_addr: &str) -> Result<(), String> {
@@ -362,11 +517,14 @@ pub fn drive_run(
     proxy.scheduler.shutdown();
 
     let violations = workload.check_real(&mut admin, &log)?;
+    let tables_schema = introspect_tables(&mut admin, &workload.tables())?;
+    let final_db = snapshot_canonical_db(&mut admin, &tables_schema)?;
     Ok(ExecOutcome {
         steps_by_actor,
         log,
         violations,
         divergence,
+        final_db,
     })
 }
 
@@ -398,12 +556,15 @@ pub fn run_oracle(
         .map_err(|e| format!("admin connect: {}", e))?;
     workload.reset_db(&mut admin)?;
     let tables = introspect_tables(&mut admin, &workload.tables())?;
+    let seq_tables = detect_seq_tables(&mut admin, &tables);
     drop(admin);
 
     let mut tree = ProgramTree::new();
     let mut pg_runs = 0;
     let mut checks = 0;
     let mut distinct_states = 0;
+    let mut serial_baselines: Vec<SerialBaseline> = Vec::new();
+    let auto_ser = workload.auto_serializability();
 
     // 1. Seed with serial permutations
     for order in permutations(&workload.actors()) {
@@ -411,6 +572,13 @@ pub fn run_oracle(
         let out = drive_run(workload, admin_dsn, upstream_addr, Some(&order), None)?;
         for (actor, steps) in &out.steps_by_actor {
             tree.add_steps(actor, steps);
+        }
+        if auto_ser {
+            let committed = compute_committed_actors(&out.steps_by_actor);
+            serial_baselines.push(SerialBaseline {
+                db: out.final_db,
+                committed,
+            });
         }
     }
 
@@ -434,6 +602,7 @@ pub fn run_oracle(
             checks,
             distinct_states,
             ms: t0.elapsed().as_millis() as u64,
+            serial_baselines: vec![],
         });
     }
     if !tree.conflicts.is_empty() {
@@ -455,6 +624,7 @@ pub fn run_oracle(
             checks,
             distinct_states,
             ms: t0.elapsed().as_millis() as u64,
+            serial_baselines: vec![],
         });
     }
 
@@ -466,7 +636,12 @@ pub fn run_oracle(
             tables: tables.clone(),
             invariants: workload.invariants(),
             allow_crash: workload.allow_crash(),
-            detect_deadlocks: workload.detect_deadlocks(),
+            detect_deadlocks: workload.detect_deadlocks() || auto_ser,
+            serial_baselines: if auto_ser {
+                serial_baselines.clone()
+            } else {
+                vec![]
+            },
         };
         let gen = generate_model(&input, &tree);
         checks += 1;
@@ -486,6 +661,7 @@ pub fn run_oracle(
                 checks,
                 distinct_states,
                 ms: t0.elapsed().as_millis() as u64,
+                serial_baselines: vec![],
             });
         }
         if res.status != "invariant" {
@@ -533,6 +709,7 @@ pub fn run_oracle(
                 checks,
                 distinct_states,
                 ms: t0.elapsed().as_millis() as u64,
+                serial_baselines: vec![],
             });
         }
         if !tree.conflicts.is_empty() {
@@ -554,6 +731,7 @@ pub fn run_oracle(
                 checks,
                 distinct_states,
                 ms: t0.elapsed().as_millis() as u64,
+                serial_baselines: vec![],
             });
         }
 
@@ -574,6 +752,7 @@ pub fn run_oracle(
                     checks,
                     distinct_states,
                     ms: t0.elapsed().as_millis() as u64,
+                    serial_baselines: vec![],
                 });
             }
             continue;
@@ -590,6 +769,22 @@ pub fn run_oracle(
         {
             real_violations.push("PostgreSQL deadlock detected (SQLSTATE 40P01)".into());
         }
+        if prop == "Serializability"
+            && real_violations.is_empty()
+            && auto_ser
+            && !serial_baselines_match(
+                &real.final_db,
+                &compute_committed_actors(&real.steps_by_actor),
+                &serial_baselines,
+                &tables,
+                &seq_tables,
+            )
+        {
+            real_violations.push(
+                "Non-serializable outcome: concurrent final DB / commit outcomes differ from all serial orderings"
+                    .into(),
+            );
+        }
         if !real_violations.is_empty() && real.divergence.is_none() {
             let story = format_story(&real.log, &real_violations);
             return Ok(OracleReport {
@@ -604,6 +799,7 @@ pub fn run_oracle(
                 checks,
                 distinct_states,
                 ms: t0.elapsed().as_millis() as u64,
+                serial_baselines: if auto_ser { serial_baselines } else { vec![] },
             });
         }
 
@@ -623,6 +819,7 @@ pub fn run_oracle(
                 checks,
                 distinct_states,
                 ms: t0.elapsed().as_millis() as u64,
+                serial_baselines: vec![],
             });
         }
     }
@@ -639,5 +836,6 @@ pub fn run_oracle(
         checks,
         distinct_states,
         ms: t0.elapsed().as_millis() as u64,
+        serial_baselines: vec![],
     })
 }

@@ -1,0 +1,31 @@
+{
+  "name": "drizzle-uuid-invite-fixed",
+  "app_cmd": [
+    "env",
+    "NODE_PATH=/tmp/eval-node-deps/node_modules",
+    "node",
+    "eval/apps/node_eval_server.cjs"
+  ],
+  "app_port": 19201,
+  "health_path": "/health",
+  "setup_sql": "DROP TABLE IF EXISTS memberships, invites;CREATE TABLE invites (id INT PRIMARY KEY, code TEXT NOT NULL, used BOOLEAN NOT NULL);CREATE TABLE memberships (id TEXT PRIMARY KEY, invite_id INT NOT NULL, member_name TEXT NOT NULL);INSERT INTO invites VALUES (1, 'TEAM-42', false);",
+  "tables": [
+    "invites",
+    "memberships"
+  ],
+  "invariants": [],
+  "requests": [
+    {
+      "actor": "conn1",
+      "method": "POST",
+      "path": "/fixed/drizzle-uuid-invite",
+      "body": "{\"code\": \"TEAM-42\", \"member\": \"alice\"}"
+    },
+    {
+      "actor": "conn2",
+      "method": "POST",
+      "path": "/fixed/drizzle-uuid-invite",
+      "body": "{\"code\": \"TEAM-42\", \"member\": \"bob\"}"
+    }
+  ]
+}
