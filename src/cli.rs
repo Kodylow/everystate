@@ -266,6 +266,21 @@ pub fn result_json_with(model: &Model, res: &CheckResult, extended: bool, counts
                 o.push(':');
                 json_str(&var_text(&t.state, j), &mut o);
             }
+            // The same state as plain JSON (strings, numbers, arrays, objects), so a program reading the
+            // trace does not have to parse TLA+ value syntax. Unassigned variables are null.
+            o.push_str("},\"values\":{");
+            for (j, v) in model.vars.iter().enumerate() {
+                if j > 0 {
+                    o.push(',');
+                }
+                json_str(&v.name.to_string(), &mut o);
+                o.push(':');
+                if t.state.is_undef(j) {
+                    o.push_str("null");
+                } else {
+                    crate::conform::to_json(&t.state.get(j)).write(&mut o);
+                }
+            }
             o.push_str("}}");
         }
         o.push(']');
