@@ -1,5 +1,13 @@
 # everystate
 
+## 0.4.6
+
+### Patch Changes
+
+- afd0b10: Two operators with nothing to say which binds tighter are a parse error, as in every version of TLC: `a \cup b \cap c`, `A /\ B \/ C` written on one line, `a = b = c`, `[]x'`. everystate accepted these and grouped them left to right; now it reports TLC's "Precedence conflict", so write the parentheses. The message names the operators as SANY does (`\union`, `\leq`, `-.`). The README says which TLC everystate follows.
+- 47446a9: A safety check uses much less memory: a state is no longer kept once it has been expanded. A counterexample's states are found again by taking its steps (the same states as before, in every setting and with workers). Peak memory on models whose states are large: MCLamportMutex 605 MB to 121 MB with one worker and 246 MB to 140 MB with four, PlusCal's Detlefs 1004 MB to 142 MB and 618 MB to 215 MB, a 14-million-state Philosophers 1087 MB to 732 MB; run time is unchanged. States are still all kept with temporal properties, `-dump`, a state store, and when the specification prints, sets a TLC register, reads a file or chooses at random, since taking a step again would repeat that.
+- 894fd5a: The binary inside the archives attached to a GitHub release is executable. (It was packed with mode 644, so a tool installing from the archive got a file it could not run; the npm package and the Homebrew formula were not affected.)
+
 ## 0.4.5
 
 ### Patch Changes
