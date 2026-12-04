@@ -272,8 +272,8 @@ fn extract_typescript(file: &str, source: &str) -> FileGraph {
                     }
                 }
             }
-            let is_action_atom = stmt.contains("atom(null,")
-                || stmt.contains("atom( null,")
+            let stmt_nospace: String = stmt.chars().filter(|c| !c.is_whitespace()).collect();
+            let is_action_atom = stmt_nospace.contains("atom(null,")
                 || stmt.contains("=>");
             if is_atom_call && !is_action_atom {
                 let prefix = &clean[..pos];
@@ -352,9 +352,10 @@ fn extract_typescript(file: &str, source: &str) -> FileGraph {
         let mut is_async = false;
 
         if trimmed.contains("= atom(") || trimmed.contains("= atom (") {
-            let win_end = (i + 10).min(clean_lines.len());
+            let win_end = (i + 14).min(clean_lines.len());
             let window = clean_lines[i..win_end].join(" ");
-            if window.contains("atom(null,") || window.contains("atom( null,") {
+            let window_nospace: String = window.chars().filter(|c| !c.is_whitespace()).collect();
+            if window_nospace.contains("atom(null,") {
                 if let Some(eq) = clean.find('=') {
                     candidate_name = extract_ident_before(clean, eq);
                 }
