@@ -346,14 +346,24 @@ except in a few rare forms, which are reported as errors: a selector applied to 
 in a standard module, the left operand of `a /\ b /\ c` written without parentheses, the argument tuple of
 `f[a, b]`, and the body of a recursive function definition (`docs/TLC_NOTES.md`, section 12).
 
-## PostgreSQL Concurrency Oracle (`everystate race` & `everystate pg-proxy`)
+## PostgreSQL Concurrency Oracle (`everystate race`, `pg-proxy`, `egress-proxy`)
 
-In addition to general-purpose TLA+ model checking (`everystate <Spec.tla>`) and trace conformance (`everystate conform`), this fork includes a native Rust, zero-code-change PostgreSQL 18 wire-protocol concurrency oracle:
+In addition to general-purpose TLA+ model checking (`everystate <Spec.tla>`) and trace conformance (`everystate conform`), this fork includes:
 
-- **`everystate race --app-spec <spec.json> --auto`**: starts your unmodified app behind a transparent PostgreSQL v3 wire proxy, learns the SQL program tree off the wire, model-checks all concurrent interleavings for serializability violations and deadlocks (no handwritten invariants required), and confirms every counterexample on real PostgreSQL 18.
-- **Deterministic repros & HTML traces**: pass `--repro-out <file.json>` to save a failing interleaving, `--repro <file.json>` to replay it deterministically before/after a fix, and `--report <trace.html>` for a self-contained visual trace.
-- **Standalone proxy**: `everystate pg-proxy --listen 127.0.0.1:15432 --upstream 127.0.0.1:5432` inspects/forwards wire traffic directly.
-- **Built-in Hermitage + PG18 suite**: `everystate race --hermitage` runs 25 isolation, locking, and savepoint checks against local PostgreSQL.
+- **`everystate race --spec <spec.json> --auto`**: starts your unmodified app behind a transparent PostgreSQL v3 wire proxy, learns the SQL program tree off the wire, model-checks all concurrent interleavings for serializability violations and deadlocks (no handwritten invariants required), and confirms every counterexample on real PostgreSQL 18.
+- **HAR / GraphQL traffic replay (`--from-har`)**: turn a recorded browser `.har` file (preserving headers/auth/bodies) directly into a 2-actor concurrent race scenario:
+  ```sh
+  everystate race --from-har capture.har --match DeploymentLifecycleCommand --app-cmd "node server.js" --tables deployments --emit-spec spec.json
+  ```
+- **DB + Egress fault-injection proxy (`everystate egress-proxy` / `--egress-fault`)**: wraps downstream HTTP/webhook/queue endpoints with deterministic faults (`fail-500`, `fail-after-forward`, `drop`, `delay:<ms>`, `duplicate`) to prove DB-to-downstream split-brain bugs.
+- **Deterministic repros & HTML traces**: pass `--save-repro <file.json>` to save a failing interleaving, `--repro <file.json>` to replay it deterministically before/after a fix, and `--report <trace.html>` for a self-contained visual trace.
+- **Built-in Hermitage + PG18 suite**: `everystate race --hermitage` runs isolation, locking, and savepoint checks against local PostgreSQL.
+
+## Static Writer-Graph Auditor, PR Mode & Test Generator (`audit`, `pr`, `to-test`)
+
+- **`everystate audit <file-or-dir> [--diff <ref|file>] [--json | --markdown]`**: scans TypeScript/TSX/JS, Go, and Python state variables (Jotai atoms, React hooks, DB/egress handlers) across the full writer graph — including writers outside a diff — and flags `OPT_NO_ROLLBACK`, `IMMER_NOOP_REF`, `SHADOW_STATE_DRIFT`, `ASYNC_RMW_RACE`, and `SPLIT_BRAIN_DISPATCH`.
+- **`everystate pr [<pr-number|url>] [--base origin/main...HEAD] [--markdown]`**: zero-ceremony PR auditor that fetches the diff (`gh pr diff` or `git diff`), audits every touched file's complete writer matrix, and outputs a 1-screen dispositive proof.
+- **`everystate to-test --from-audit <audit.json> | --from-repro <repro.json> | --from-trace <trace.json> [--lang ts|go|py]`**: turns audit findings, saved race repros, or TLA+ counterexamples into runnable Vitest, Go, or pytest interleaving tests.
 
 Install from this repository:
 

@@ -6,6 +6,7 @@
 //! connection-registration handshake so the proxy maps each request to its actor with zero code
 //! changes to the application.
 
+use crate::pg::egress::{EgressFault, EgressProxy};
 use crate::pg::model::{InvariantSpec, SerialBaseline};
 use crate::pg::oracle::{
     compute_actor_writes, compute_committed_actors, detect_seq_tables, drive_run,
@@ -13,6 +14,7 @@ use crate::pg::oracle::{
 };
 use crate::pg::proxy::{ProxyServer, StepRecord};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::process::{Child, Command, Stdio};
@@ -25,6 +27,8 @@ pub struct HttpRequestSpec {
     pub actor: String,
     pub method: String,
     pub path: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
     #[serde(default)]
     pub body: Option<String>,
 }
@@ -32,7 +36,7 @@ pub struct HttpRequestSpec {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppScenarioSpec {
     pub name: String,
-    /// Shell command to start the unmodified app; `{PROXY_PORT}` and `{APP_PORT}` are substituted.
+    /// Shell command to start the unmodified app; `{PROXY_PORT}`, `{APP_PORT}`, and `{EGRESS_PORT}` are substituted.
     pub app_cmd: Vec<String>,
     pub app_port: u16,
     #[serde(default)]
@@ -56,6 +60,15 @@ pub struct AppScenarioSpec {
     /// Effects that must appear at most once in `effects_log`.
     #[serde(default)]
     pub once_effects: Vec<String>,
+    /// Optional downstream host:port to wrap with `everystate`'s egress fault-injection proxy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_upstream: Option<String>,
+    /// Fault mode for the egress proxy: pass | fail-500 | fail-after-forward | drop | delay:<ms> | duplicate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_fault: Option<String>,
+    /// Which outbound call index (1-based; 0 = all) receives the egress fault.
+    #[serde(default)]
+    pub egress_on_call: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -70,6 +83,7 @@ pub struct SavedRepro {
 pub struct AppWorkload {
     pub spec: AppScenarioSpec,
     child: Mutex<Option<Child>>,
+    egress_proxy: Mutex<Option<EgressProxy>>,
 }
 
 impl AppWorkload {
@@ -77,6 +91,7 @@ impl AppWorkload {
         Self {
             spec,
             child: Mutex::new(None),
+            egress_proxy: Mutex::new(None),
         }
     }
 
@@ -87,6 +102,11 @@ impl AppWorkload {
                 let _ = c.wait();
             }
         }
+        if let Ok(mut eg) = self.egress_proxy.lock() {
+            if let Some(mut p) = eg.take() {
+                p.stop();
+            }
+        }
     }
 
     fn start_app(&self, proxy_addr: &str) -> Result<(), String> {
@@ -94,13 +114,31 @@ impl AppWorkload {
         if let Some(ref eff) = self.spec.effects_log {
             let _ = std::fs::remove_file(eff);
         }
+        let mut egress_port = String::new();
+        let mut egress_url = String::new();
+        if let Some(ref up) = self.spec.egress_upstream {
+            let fault = match &self.spec.egress_fault {
+                Some(f) => EgressFault::parse(f)?,
+                None => EgressFault::FailAfterForward,
+            };
+            let ep = EgressProxy::start("127.0.0.1:0", up, fault, self.spec.egress_on_call)?;
+            egress_port = ep
+                .listen_addr
+                .rsplit(':')
+                .next()
+                .unwrap_or("")
+                .to_string();
+            egress_url = format!("http://{}", ep.listen_addr);
+            *self.egress_proxy.lock().unwrap() = Some(ep);
+        }
         let proxy_port = proxy_addr.rsplit(':').next().unwrap_or("5432");
         let app_port_s = self.spec.app_port.to_string();
         let mut cmd = Command::new(&self.spec.app_cmd[0]);
         for arg in &self.spec.app_cmd[1..] {
             cmd.arg(
                 arg.replace("{PROXY_PORT}", proxy_port)
-                    .replace("{APP_PORT}", &app_port_s),
+                    .replace("{APP_PORT}", &app_port_s)
+                    .replace("{EGRESS_PORT}", &egress_port),
             );
         }
         cmd.env("PGHOST", "127.0.0.1")
@@ -116,6 +154,10 @@ impl AppWorkload {
             .env("PORT", &app_port_s)
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        if !egress_url.is_empty() {
+            cmd.env("EGRESS_PROXY_URL", &egress_url)
+                .env("EGRESS_PROXY_PORT", &egress_port);
+        }
         if let Some(ref eff) = self.spec.effects_log {
             cmd.env("EFFECTS_LOG", eff);
         }
@@ -151,9 +193,20 @@ fn send_http(port: u16, req: &HttpRequestSpec) {
     if let Ok(mut s) = TcpStream::connect(&addr) {
         let _ = s.set_read_timeout(Some(Duration::from_secs(15)));
         let body = req.body.as_deref().unwrap_or("");
+        let mut has_ct = false;
+        let mut extra_headers = String::new();
+        for (k, v) in &req.headers {
+            if k.eq_ignore_ascii_case("content-type") {
+                has_ct = true;
+            }
+            extra_headers.push_str(&format!("{}: {}\r\n", k, v));
+        }
+        if !has_ct {
+            extra_headers.push_str("Content-Type: application/json\r\n");
+        }
         let http = format!(
-            "{} {} HTTP/1.1\r\nHost: localhost:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            req.method, req.path, port, body.len(), body
+            "{} {} HTTP/1.1\r\nHost: localhost:{}\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+            req.method, req.path, port, extra_headers, body.len(), body
         );
         let _ = s.write_all(http.as_bytes());
         let _ = s.flush();
@@ -260,8 +313,26 @@ pub fn run_app_spec(
 ) -> Result<OracleReport, String> {
     let raw = std::fs::read_to_string(spec_path)
         .map_err(|e| format!("read spec {}: {}", spec_path, e))?;
-    let mut spec: AppScenarioSpec =
+    let spec: AppScenarioSpec =
         serde_json::from_str(&raw).map_err(|e| format!("parse spec {}: {}", spec_path, e))?;
+    run_app_scenario(
+        spec,
+        admin_dsn,
+        upstream_addr,
+        save_repro_path,
+        report_path,
+        auto_mode,
+    )
+}
+
+pub fn run_app_scenario(
+    mut spec: AppScenarioSpec,
+    admin_dsn: &str,
+    upstream_addr: &str,
+    save_repro_path: Option<&str>,
+    report_path: Option<&str>,
+    auto_mode: bool,
+) -> Result<OracleReport, String> {
     if auto_mode {
         spec.auto_serializability = true;
         spec.detect_deadlocks = true;

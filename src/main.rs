@@ -15,6 +15,22 @@ fn main() {
         argv.remove(0);
         std::process::exit(everystate::pg::run_pg_proxy_cli(&argv));
     }
+    if argv.first().map(|a| a == "egress-proxy").unwrap_or(false) {
+        argv.remove(0);
+        std::process::exit(everystate::pg::egress::run_egress_proxy_cli(&argv));
+    }
+    if argv.first().map(|a| a == "audit").unwrap_or(false) {
+        argv.remove(0);
+        std::process::exit(everystate::audit::run_audit_cli(&argv));
+    }
+    if argv.first().map(|a| a == "pr").unwrap_or(false) {
+        argv.remove(0);
+        std::process::exit(everystate::audit::run_pr_cli(&argv));
+    }
+    if argv.first().map(|a| a == "to-test").unwrap_or(false) {
+        argv.remove(0);
+        std::process::exit(everystate::codegen::run_to_test_cli(&argv));
+    }
     let race = argv.first().map(|a| a == "race").unwrap_or(false) && { argv.remove(0); true };
     if argv.first().map(|a| a == "--ppr").unwrap_or(false) {
         // test hook: pretty-print the value on stdin at the given width (default 80), as TLC's Values.ppr does

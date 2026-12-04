@@ -1,10 +1,14 @@
 //! everystate: a TLA+ model checker (TLC-compatible). The core is free of direct file-system, clock
 //! and process access (see `host`), so it also builds for WebAssembly.
 pub mod ast;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod audit;
 pub mod bundled;
 pub mod cfg;
 pub mod checker;
 pub mod codec;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod codegen;
 pub mod cli;
 pub mod community;
 pub mod compile;
