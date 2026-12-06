@@ -364,6 +364,7 @@ In addition to general-purpose TLA+ model checking (`everystate <Spec.tla>`) and
 - **`everystate audit <file-or-dir> [--diff <ref|file>] [--json | --markdown]`**: scans TypeScript/TSX/JS, Go, and Python state variables (Jotai atoms, React hooks, DB/egress handlers) across the full writer graph — including writers outside a diff — and flags `OPT_NO_ROLLBACK`, `IMMER_NOOP_REF`, `SHADOW_STATE_DRIFT`, `ASYNC_RMW_RACE`, and `SPLIT_BRAIN_DISPATCH`.
 - **`everystate pr [<pr-number|url>] [--base origin/main...HEAD] [--markdown]`**: zero-ceremony PR auditor that fetches the diff (`gh pr diff` or `git diff`), audits every touched file's complete writer matrix, and outputs a 1-screen dispositive proof.
 - **`everystate to-test --from-audit <audit.json> | --from-repro <repro.json> | --from-trace <trace.json> [--lang ts|go|py]`**: turns audit findings, saved race repros, or TLA+ counterexamples into runnable Vitest, Go, or pytest interleaving tests.
+- **`everystate chart <SPEC.tla> [--config FILE] [--view FILE.mjs] [--out DIR] [--max-states 500] [--json]`**: zero-Java, multi-rule TLA+ statechart compiler — checks every `INVARIANT`, `NoDeadlock`, and temporal `PROPERTY` without stopping at the first break, projects raw variables/actions through an operator-language `--view` module (flat, nested, or parallel regions with auto `[when ...]` guards), marks `breaks` / `mayBreak` / `bugPath` / `repeats`, and emits `chart.mmd` (Pele/mmdr-compatible Mermaid `stateDiagram-v2`) + `report.md`.
 
 Install from this repository:
 

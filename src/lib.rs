@@ -5,6 +5,8 @@ pub mod ast;
 pub mod audit;
 pub mod bundled;
 pub mod cfg;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod chart;
 pub mod checker;
 pub mod codec;
 #[cfg(not(target_arch = "wasm32"))]

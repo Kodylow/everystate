@@ -32,6 +32,7 @@ fn main() {
         std::process::exit(everystate::codegen::run_to_test_cli(&argv));
     }
     let race = argv.first().map(|a| a == "race").unwrap_or(false) && { argv.remove(0); true };
+    let chart = argv.first().map(|a| a == "chart").unwrap_or(false) && { argv.remove(0); true };
     if argv.first().map(|a| a == "--ppr").unwrap_or(false) {
         // test hook: pretty-print the value on stdin at the given width (default 80), as TLC's Values.ppr does
         use std::io::{Read, Write};
@@ -50,6 +51,8 @@ fn main() {
             let host = Rc::new(NativeHost);
             let code = if race {
                 everystate::pg::run_race_cli(&argv)
+            } else if chart {
+                everystate::chart::run_chart_cli(&argv)
             } else if java {
                 everystate::cli::run_java_shim(&argv, host)
             } else {
